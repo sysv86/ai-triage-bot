@@ -1,18 +1,7 @@
-name: 'AI Triage Bot'
+name: 'Gemini AI Triage Bot'
 description: >
-  Reads a repo's diff/code via Gemini and automatically labels issues/PRs
-  (including a "trash" tag for junk), with antispam and anti-abuse protection.
-  Optionally (off by default) answers questions in GitHub Discussions when
-  @-mentioned by a repo owner/collaborator — see discussions-enabled.
-  Optionally (off by default) also acts as an agent: @-mentioned in a
-  comment by an authorized owner/collaborator, it opens a new PR with a
-  proposed code change or files a new related issue — see agent-enabled.
-  Optionally (off by default) rates a single commit's quality when the
-  repo OWNER comments on it and @-mentions the trigger phrase — see
-  commit-review-enabled. Optionally (off by default, and requires at
-  least one target to be configured first) lets the repo OWNER trigger a
-  pre-configured GitHub Actions workflow (e.g. a test suite or a release
-  build) from a comment on an issue/PR — see workflow-dispatch-enabled.
+  Triages GitHub issues and PRs with Gemini: auto-labels, comments,
+  duplicate detection, spam and abuse protection.
 author: 'sysv86'
 branding:
   icon: 'cpu'
