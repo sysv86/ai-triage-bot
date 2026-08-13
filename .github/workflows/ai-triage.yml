@@ -1,0 +1,191 @@
+name: AI Triage
+
+on:
+  issues:
+    types: [opened]
+  # pull_request_target (not pull_request!) is deliberate: the bot needs
+  # write access (labels/comments) even for PRs from forks. This is safe
+  # because we do NOT check out or execute the PR's own code — only read
+  # its diff and file contents via the GitHub API. If you ever add a step
+  # like `actions/checkout` with a ref on the PR's head, or run any code
+  # from the PR, remove pull_request_target — that's the classic "pwn
+  # request" vulnerability.
+  pull_request_target:
+    types: [opened]
+  # discussion_comment (created only) feeds the Discussions Q&A feature —
+  # see discussions-enabled below. This trigger firing does NOT mean the
+  # bot does anything: discussions-enabled defaults to 'false', and even
+  # when turned on the bot ignores every comment except one that
+  # @-mentions discussion-trigger AND was posted by a verified repo
+  # owner/collaborator. Every other discussion_comment run exits in the
+  # first few lines of internal/triage/discussion.go without calling the
+  # GitHub API or the AI.
+  discussion_comment:
+    types: [created]
+  # issue_comment (created only) feeds the agent-command feature — see
+  # agent-enabled below — AND the workflow-dispatch feature — see
+  # workflow-dispatch-enabled below. GitHub fires this for a new comment on
+  # EITHER an issue or a pull request. This trigger firing does NOT mean
+  # the bot does anything: both features default to 'false', and even when
+  # turned on the bot ignores every comment except one that @-mentions the
+  # relevant trigger phrase AND was posted by an authorized author. Every
+  # other issue_comment run exits in the first few lines of
+  # internal/triage/issuecomment.go without calling the GitHub API or the AI.
+  issue_comment:
+    types: [created]
+  # commit_comment (created only) feeds the commit-review feature — see
+  # commit-review-enabled below. This trigger firing does NOT mean the bot
+  # does anything: commit-review-enabled defaults to 'false', and even when
+  # turned on the bot ignores every comment except one that @-mentions
+  # commit-review-trigger AND was posted by the repository's verified
+  # OWNER specifically. Every other commit_comment run exits in the first
+  # few lines of internal/triage/commitcomment.go without calling the
+  # GitHub API or the AI.
+  commit_comment:
+    types: [created]
+
+permissions:
+  issues: write
+  pull-requests: write
+  # write (not read) because: (a) the moderation feature persists a small
+  # per-author offense-count JSON file to the repo via the Contents API
+  # (see internal/moderation), and (b) the optional AI Agent feature
+  # (agent-enabled below, off by default) creates branches, commits
+  # generated file changes, and opens PRs/issues — see
+  # internal/triage/agent.go. Neither of these, by itself, grants the bot
+  # the ability to delete issues or block users — that needs the
+  # separate, more privileged moderation-token input below.
+  contents: write
+  # Required ONLY for the Discussions feature (discussions-enabled below,
+  # off by default) — GitHub gates every Discussions GraphQL mutation
+  # (posting a reply, closing, locking, ...) behind this scope for
+  # GITHUB_TOKEN, regardless of the other permissions above. Harmless to
+  # leave granted even with the feature off: nothing in the bot touches
+  # Discussions unless discussions-enabled is 'true'.
+  discussions: write
+  # Required ONLY for the workflow-dispatch feature (workflow-dispatch-enabled
+  # below, off by default) — GitHub's `workflow_dispatch` REST API needs
+  # this scope for GITHUB_TOKEN specifically; neither contents:write nor
+  # issues:write covers it. Harmless to leave granted even with the
+  # feature off: nothing in the bot calls this API unless
+  # workflow-dispatch-enabled is 'true' (and, even then, only after at
+  # least one target is configured — see workflow-dispatch-targets).
+  actions: write
+
+concurrency:
+  group: ai-triage-${{ github.event.issue.number || github.event.pull_request.number || github.event.discussion.number || github.event.comment.commit_id }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      # Check out ONLY the repo's base branch (the bot's own code plus
+      # .github/ai-triage/*), not the PR's head — see the pull_request_target
+      # note above.
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/ai-triage-bot
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          gemini-api-keys: ${{ secrets.GEMINI_API_KEYS }}
+          # Optional parameters — uncomment and adjust as needed:
+          # gemini-model: gemini-3.5-flash-lite
+          # gemini-max-retries: '3'          # extra attempts per key on rate-limit before rotating keys
+          # gemini-retry-base-delay-ms: '2000'
+          # gemini-retry-max-delay-ms: '20000'
+          # templates-path: .github/ai-triage/templates.md  # optional canned-patterns file
+          # spam-window-minutes: '60'
+          # spam-threshold: '5'
+          # max-files: '4'
+          # max-extracted-paths: '30'   # anti-abuse: max file paths accepted from an issue body
+          # max-referenced-issues: '5'  # max other issues/PRs (via "#123") resolved for context
+          # max-api-calls: '60'         # circuit breaker: max GitHub API calls per run
+          # max-attachments: '4'        # 0 = never read screenshots/files from the issue/PR
+          # max-attachment-bytes: '8000000'
+          #
+          # Moderation (doxxing/severe-abuse auto-removal, ban on repeat
+          # offense) works out of the box in "soft" mode: violating content
+          # gets redacted, closed, and locked automatically. To also
+          # actually DELETE the issue and actually BLOCK a repeat offender,
+          # provide a separate, more privileged PAT here — see
+          # moderation-token's description in action.yml for the exact
+          # scopes required and why github-token above can't do this:
+          # moderation-token: ${{ secrets.MODERATION_TOKEN }}
+          # moderation-log-issue: '1'   # post an audit trail comment on issue #1 for every moderation action
+          #
+          # GitHub Discussions Q&A — a separate feature from issue/PR
+          # triage above, OFF by default. Uncomment to turn it on: an
+          # authorized owner/collaborator mentions discussion-trigger in a
+          # discussion comment (e.g. "@github-discussions, are users right
+          # about this error?"), and the bot reads the discussion, its
+          # comments, and the repo's code before answering. Requires
+          # .github/ai-triage/discussion_instructions.md to exist (see the
+          # README) and the `discussions: write` permission above.
+          # discussions-enabled: 'true'
+          # discussion-trigger: '@github-discussions'
+          # discussion-spam-window-minutes: '60'
+          # discussion-spam-threshold: '5'
+          # discussion-max-comments: '40'
+          #
+          # AI Agent — a third, separate feature, OFF by default. Uncomment
+          # to let an authorized owner/collaborator @-mention agent-trigger
+          # in a comment on an issue, a PR, or (if discussions-enabled is
+          # ALSO on) a discussion, pointing the bot at a target issue/PR:
+          #   "@github-actions make me a PR to fix this issue: #31"
+          #   "@github-actions make another issue related to this: #32"
+          #   "@github-actions read this PR: #51, and make a better version"
+          # The bot reads the target and the repo's own code, then opens a
+          # NEW pull request (never merged automatically, never touching
+          # the target) or files a new related issue. Requires
+          # .github/ai-triage/agent_instructions.md to exist (see the
+          # README) and the issue_comment trigger above.
+          # agent-enabled: 'true'
+          # agent-trigger: '@github-actions'
+          # agent-allowed-users: ''       # optional extra allowlist, comma-separated logins; empty = trust admin/write access alone
+          # agent-max-context-files: '6'
+          # agent-max-output-files: '6'   # max files ONE generated PR may touch
+          # agent-max-output-bytes: '150000'
+          # agent-spam-window-minutes: '60'
+          # agent-spam-threshold: '3'
+          #
+          # Commit review — a fourth, separate feature, OFF by default.
+          # Uncomment to let the repository OWNER specifically (stricter
+          # than agent-enabled's admin-or-write bar — this checks for
+          # admin/owner permission only) comment directly on a commit and
+          # @-mention commit-review-trigger for an AI rating of that one
+          # commit's message and diff:
+          #   "@github-discussions, rate my commit fix"
+          #   "@github-discussions, review this — did I miss an edge case?"
+          # Requires .github/ai-triage/commit_review_instructions.md to
+          # exist (see the README) and the commit_comment trigger above.
+          # commit-review-enabled: 'true'
+          # commit-review-trigger: '@github-discussions'
+          # commit-review-allowed-users: ''  # optional extra allowlist, comma-separated logins; empty = trust the live owner check alone
+          # commit-review-spam-window-minutes: '60'
+          # commit-review-spam-threshold: '5'
+          #
+          # Workflow dispatch — a fifth, separate feature, OFF by default,
+          # AND it will not actually turn on without at least one target
+          # configured below (a hard config error otherwise — this feature
+          # never guesses what to run). Uncomment BOTH lines, filling in
+          # your own workflow file name(s), to let the repository OWNER
+          # trigger a pre-configured GitHub Actions workflow — a test
+          # suite, a release build, ... — from a comment on an issue or PR:
+          #   "@github-discussions, compile this pr for verification and run the tests"
+          #   "@github-discussions, start the release APK build (no debug)"
+          # This bot only calls the `workflow_dispatch` API against a
+          # workflow file YOU name here; it never writes or edits that
+          # file's contents, and no AI model is involved in choosing which
+          # configured target a comment means — that's a plain keyword
+          # match against the comment's own text. Requires the
+          # issue_comment trigger above and the `actions: write`
+          # permission above (already granted). See
+          # workflow-dispatch-targets' full description in action.yml for
+          # every field.
+          # workflow-dispatch-enabled: 'true'
+          # workflow-dispatch-trigger: '@github-discussions'
+          # workflow-dispatch-targets: '[{"name":"test","keywords":["test","verify","compile"],"workflow":"ci-tests.yml","ref":"head","inputs":{"pr_number":"{{pr_number}}"}},{"name":"release-apk","keywords":["release","apk","build"],"workflow":"release-apk.yml","ref":"head","inputs":{"pr_number":"{{pr_number}}","mode":"release"}}]'
+          # workflow-dispatch-allowed-users: ''  # optional extra allowlist, comma-separated logins; empty = trust the live owner check alone
+          # workflow-dispatch-spam-window-minutes: '60'
+          # workflow-dispatch-spam-threshold: '3'

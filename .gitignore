@@ -1,0 +1,4 @@
+# Go build artifacts
+*.test
+*.out
+bin/
