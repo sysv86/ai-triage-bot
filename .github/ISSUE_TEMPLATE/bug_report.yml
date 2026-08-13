@@ -1,0 +1,53 @@
+name: Bug report
+description: The AI Triage Bot action behaves incorrectly
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Fill in only what you know — missing fields get the
+        `needs-info` label instead of wasting your time.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: The exact failure — paste the error/log lines you saw.
+      placeholder: |
+        The action failed with:
+        ...
+    validations:
+      required: true
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Workflow and inputs
+      description: Your workflow file (or the exact action reference line) plus the inputs you set, or confirm all defaults.
+      render: yaml
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Link the issue/PR the bot processed, or describe the exact trigger (event, feature enabled).
+      placeholder: |
+        1. Opened an issue / PR
+        2. Bot commented ...
+        3. Expected ..., actual ...
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Gemini model
+      description: The `gemini-model` input if you set a non-default one.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and this is not a duplicate
+          required: true
+        - label: I included the required fields (what, workflow, repro)
+          required: true
