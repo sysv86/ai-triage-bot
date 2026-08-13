@@ -15,6 +15,7 @@ func baseEnv(t *testing.T) {
 }
 
 func TestLoadRequiresGitHubToken(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "") // explicitly empty: a host shell may carry one
 	t.Setenv("GEMINI_API_KEYS", "key1")
 	t.Setenv("GITHUB_EVENT_NAME", "issues")
 	t.Setenv("GITHUB_EVENT_PATH", "/tmp/event.json")
@@ -25,6 +26,7 @@ func TestLoadRequiresGitHubToken(t *testing.T) {
 
 func TestLoadRequiresGeminiKeys(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "gh-token")
+	t.Setenv("GEMINI_API_KEYS", "") // explicitly empty: a host shell may carry keys
 	t.Setenv("GITHUB_EVENT_NAME", "issues")
 	t.Setenv("GITHUB_EVENT_PATH", "/tmp/event.json")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GEMINI_API_KEYS") {
@@ -35,6 +37,10 @@ func TestLoadRequiresGeminiKeys(t *testing.T) {
 func TestLoadRequiresEventContext(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "gh-token")
 	t.Setenv("GEMINI_API_KEYS", "key1")
+	// Explicitly empty: on a GitHub Actions runner these are always set, and
+	// Load() must still refuse to start without a real event context.
+	t.Setenv("GITHUB_EVENT_NAME", "")
+	t.Setenv("GITHUB_EVENT_PATH", "")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GITHUB_EVENT_NAME") {
 		t.Errorf("want missing-event-context error, got %v", err)
 	}
