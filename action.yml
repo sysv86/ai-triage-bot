@@ -401,17 +401,18 @@ runs:
       uses: actions/setup-go@v7
       with:
         go-version: '1.26'
+        cache-dependency-path: ${{ github.action_path }}/.github/actions/ai-triage-bot/go.sum
 
     - name: Resolve Go dependencies
       shell: bash
-      working-directory: ${{ github.action_path }}
+      working-directory: ${{ github.action_path }}/.github/actions/ai-triage-bot
       run: |
         go get google.golang.org/genai@latest
         go mod tidy
 
     - name: Run AI Triage Bot
       shell: bash
-      working-directory: ${{ github.action_path }}
+      working-directory: ${{ github.action_path }}/.github/actions/ai-triage-bot
       run: go run ./cmd/bot
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}

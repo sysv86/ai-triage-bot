@@ -28,7 +28,7 @@
 
 ## Setup
 
-1. Copy `.github/actions/ai-triage-bot/` and `.github/ai-triage/` into your repository.
+1. (Optional) Vendor the files: copy `.github/actions/ai-triage-bot/` and `.github/ai-triage/` into your repository. If you don't, the action runs straight from this repo (see the workflow below).
 2. Fill in `.github/ai-triage/repo_context.md` — a detailed description of your repo. This is the bot's main system prompt.
 3. Adjust `.github/ai-triage/labels.json` to your repo's actual labels.
 4. Add a `GEMINI_API_KEYS` secret (one or more keys from [Google AI Studio](https://aistudio.google.com/), comma/newline separated).
@@ -65,7 +65,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/ai-triage-bot
+      - uses: sysv86/ai-triage-bot@v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           gemini-api-keys: ${{ secrets.GEMINI_API_KEYS }}
