@@ -52,7 +52,7 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if c.GeminiModel != "gemini-3.5-flash-lite" {
+	if c.GeminiModel != "gemini-flash-latest" {
 		t.Errorf("default model: got %q", c.GeminiModel)
 	}
 	if c.GeminiMaxRetries != 3 || c.GeminiRetryBaseDelay.String() != "2s" || c.GeminiRetryMaxDelay.String() != "20s" {

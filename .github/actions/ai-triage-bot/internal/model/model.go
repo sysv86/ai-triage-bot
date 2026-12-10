@@ -86,44 +86,7 @@ type DiscussionVerdict struct {
 	Moderation *ModerationFlag `json:"moderation,omitempty"`
 }
 
-// ---------------------------------------------------------------------
-// Agent-command flow (internal/triage/agent.go, off by default — see
-// Config.AgentEnabled). An authorized maintainer @-mentions AgentTrigger in
-// a comment on an issue, a PR, or a discussion, pointing the bot at a
-// target issue/PR ("...to fix this issue: #31", "...read this PR: #51,
-// and make a better version"), and the bot either opens a new PR with a
-// proposed code change or files a new issue related to the target. Three
-// small, separate schemas below, one per step of that pipeline — kept
-// separate because each step's failure mode and validation differ (see
-// internal/triage/agent.go's doc comment on why the model's structural
-// claims are never trusted outright).
-// ---------------------------------------------------------------------
-
-// AgentIntent is the model's classification of an authorized maintainer's
-// command — the FIRST, small AI call in the pipeline, before any repo code
-// is even read. This exists mainly so the trigger phrase can accept
-// natural language in any language ("make me a PR to fix this issue" works
-// in any language) instead of a brittle hand-rolled English keyword regex.
-type AgentIntent struct {
-	// Action is "create_pr" (the maintainer wants a code change proposed
-	// as a new pull request), "create_issue" (the maintainer wants a new,
-	// related issue filed), or "unclear" (the command doesn't map to
-	// either — the caller replies asking for clarification and stops,
-	// never guesses).
-	Action string `json:"action"`
-	// Task restates the maintainer's request as one imperative English
-	// sentence, derived ONLY from their own comment (never from the
-	// target issue/PR's content) — used in logs and as a fallback PR/issue
-	// title, not as the primary directive fed to later steps (see
-	// promptbuilder/agent.go).
-	Task string `json:"task"`
-}
-
-// AgentFileSelection is the model's choice of which repository files (from
-// a plain path listing, no content) it needs to read in full before it can
-// propose a code change — used ONLY as a fallback when a "create_pr"
-// command's target issue doesn't cite any specific file path itself (see
-// internal/triage/agent.go).
+// AgentFileSelection contains paths the model selected from a repository tree.
 type AgentFileSelection struct {
 	Paths []string `json:"paths"`
 }

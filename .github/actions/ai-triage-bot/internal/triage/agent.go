@@ -32,16 +32,19 @@
 package triage
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
+	"unicode"
 
 	"aitriage/internal/ai"
 	"aitriage/internal/config"
@@ -74,11 +77,7 @@ const agentMandatoryNote = "> **Note:** this is an automated AI agent (Gemini) a
 // independent of (and in addition to) the same rule stated in the prompt
 // (promptbuilder/agent.go's agentCodeSecurityReminder). Lowercase, checked
 // against a lowercased, cleaned path.
-var agentDeniedPathPrefixes = []string{
-	".github/workflows/", // CI definitions — never let generated code add/alter a workflow step
-	".github/actions/",   // this bot's own composite action + Go source
-	".github/ai-triage/", // this bot's own config/instructions/labels/state
-}
+var agentDeniedPathPrefixes = []string{".github", ".git", ".gitmodules"}
 
 // AgentTrigger is the surface-agnostic input to RunAgentTrigger — built by
 // the caller (HandleIssueComment for issue/PR comments, or discussion.go's
@@ -98,46 +97,39 @@ type AgentTrigger struct {
 	// is no such fallback (a discussion comment: a discussion is never a
 	// valid target itself, only a valid place to post the command from).
 	DefaultTarget int
+	commentID     string
 }
 
-// matchesAgentTrigger reports whether body contains trigger and, if so,
-// returns everything after it (leading punctuation/whitespace trimmed).
-// Any space, hyphen, or underscore IN THE CONFIGURED TRIGGER is treated as
-// interchangeable with any of the three (or with nothing at all),
-// case-insensitively — this is what lets the default trigger
-// "@github-actions" match "@github actions" and "@GitHub-actions" alike:
-// real GitHub @-mentions can't contain a space, so people who intend to
-// "mention" this bot naturally type any of these interchangeably.
+// Only a leading, exact mention can start an agent command.
 func matchesAgentTrigger(body, trigger string) (rest string, ok bool) {
 	trigger = strings.TrimSpace(trigger)
 	if trigger == "" {
 		return "", false
 	}
-	var pat strings.Builder
-	pat.WriteString("(?i)")
-	for _, r := range trigger {
-		switch r {
-		case '-', ' ', '_':
-			pat.WriteString(`[-_ ]?`)
-		default:
-			pat.WriteString(regexp.QuoteMeta(string(r)))
-		}
-	}
-	re, err := regexp.Compile(pat.String())
-	if err != nil {
-		// Should not happen for any reasonable trigger phrase (QuoteMeta
-		// escapes everything else) — fail closed to a plain substring
-		// match rather than erroring the whole run over a cosmetic issue.
-		log.Printf("agent: could not compile trigger pattern for %q, falling back to a plain substring match: %v", trigger, err)
-		return parseDiscussionTrigger(body, trigger)
-	}
-	loc := re.FindStringIndex(body)
-	if loc == nil {
+	body = strings.TrimSpace(body)
+	if len(body) < len(trigger) || !strings.EqualFold(body[:len(trigger)], trigger) {
 		return "", false
 	}
-	rest = body[loc[1]:]
-	rest = strings.TrimLeft(rest, " \t,:;-—–\n")
-	return strings.TrimSpace(rest), true
+	rest = body[len(trigger):]
+	if rest != "" && !strings.ContainsRune(" \t\r\n,:", rune(rest[0])) {
+		return "", false
+	}
+	return strings.TrimSpace(strings.TrimLeft(rest, " \t\r\n,:")), true
+}
+
+func agentCommand(text string) (action, request string) {
+	verb, rest, found := strings.Cut(text, ":")
+	if found {
+		switch strings.ToLower(strings.TrimSpace(verb)) {
+		case "ask":
+			return "comment", strings.TrimSpace(rest)
+		case "propose":
+			return "create_pr", strings.TrimSpace(rest)
+		case "issue":
+			return "create_issue", strings.TrimSpace(rest)
+		}
+	}
+	return "comment", text
 }
 
 // agentTargetRe matches the first "#NN" cross-reference in the command
@@ -172,6 +164,7 @@ func extractAgentTarget(commandText string, fallback int) (int, bool) {
 // unparseable, intent unclear, target not found, model declined, output
 // failed validation — is a NORMAL result reported back in the reply text.
 func RunAgentTrigger(ctx context.Context, cfg *config.Config, gh *ghclient.Client, aiClient *ai.Client, owner, repo string, in AgentTrigger, triggerID string) (string, error) {
+	in.commentID = triggerID
 	body, err := runAgentTrigger(ctx, cfg, gh, aiClient, owner, repo, in)
 	if err != nil {
 		return "", err
@@ -184,6 +177,14 @@ func formatAgentReply(body, triggerID string) string {
 }
 
 func runAgentTrigger(ctx context.Context, cfg *config.Config, gh *ghclient.Client, aiClient *ai.Client, owner, repo string, in AgentTrigger) (string, error) {
+	action, request := agentCommand(in.CommandText)
+	if request == "" {
+		return "Add a question or task to the mention. Use `ask: ...` for analysis or `propose: ...` for a draft PR when enabled.", nil
+	}
+	if action != "comment" && cfg.AgentMode != "propose" {
+		return "This agent is configured to answer with comments. Use `ask: ...` to analyze the code.", nil
+	}
+	in.CommandText = request
 	targetNumber, ok := extractAgentTarget(in.CommandText, in.DefaultTarget)
 	if !ok {
 		return "Couldn't find an issue/PR number in that command. Mention one explicitly (e.g. \"fix this issue: #31\"), or post the command as a comment directly on the issue/PR you mean.", nil
@@ -191,7 +192,7 @@ func runAgentTrigger(ctx context.Context, cfg *config.Config, gh *ghclient.Clien
 
 	target, err := gh.GetIssue(ctx, owner, repo, targetNumber)
 	if err != nil {
-		return fmt.Sprintf("Couldn't fetch #%d from this repository — it may not exist, or something went wrong: %v", targetNumber, err), nil
+		return "", fmt.Errorf("agent: fetching #%d: %w", targetNumber, err)
 	}
 
 	ap, err := loadAgentPrompts(cfg)
@@ -200,25 +201,52 @@ func runAgentTrigger(ctx context.Context, cfg *config.Config, gh *ghclient.Clien
 	}
 	systemPrompt := ap.systemPrompt()
 
-	intentPrompt := promptbuilder.BuildAgentIntentPrompt(in.TriggerAuthor, in.CommandText, targetNumber, target.PullRequest != nil)
-	rawIntent, err := aiClient.Generate(ctx, systemPrompt, intentPrompt)
-	if err != nil {
-		return "", fmt.Errorf("agent: classifying command: %w", err)
-	}
-	intent, err := parseAgentIntent(rawIntent)
-	if err != nil {
-		return "", fmt.Errorf("agent: parsing intent classification: %w", err)
-	}
-	log.Printf("agent: @%s -> target=#%d action=%s task=%q", in.TriggerAuthor, targetNumber, intent.Action, intent.Task)
-
-	switch intent.Action {
+	switch action {
 	case "create_issue":
 		return runAgentCreateIssue(ctx, cfg, gh, aiClient, systemPrompt, owner, repo, in, targetNumber, target)
 	case "create_pr":
 		return runAgentCreatePR(ctx, cfg, gh, aiClient, systemPrompt, owner, repo, in, targetNumber, target)
 	default:
-		return "Couldn't tell whether that's asking for a new pull request or a new issue — try being explicit, e.g. \"make me a PR to fix issue #31\" or \"file a new issue related to #32\".", nil
+		return runAgentAnswer(ctx, cfg, gh, aiClient, systemPrompt, owner, repo, in, target)
 	}
+}
+
+func runAgentAnswer(ctx context.Context, cfg *config.Config, gh *ghclient.Client, aiClient *ai.Client, systemPrompt, owner, repo string, in AgentTrigger, target *ghclient.Issue) (string, error) {
+	info := promptbuilder.AgentTargetInfo{Number: target.Number, IsPR: target.PullRequest != nil, Title: target.Title, Body: target.Body, State: target.State, Author: target.User.Login}
+	ref := ""
+	if info.IsPR {
+		pull, err := gh.GetPullRequest(ctx, owner, repo, target.Number)
+		if err != nil {
+			return "", fmt.Errorf("agent: fetching PR head: %w", err)
+		}
+		ref = pull.Head.SHA
+		if diff, err := gh.GetPullDiff(ctx, owner, repo, target.Number); err == nil {
+			info.Diff = limitDiff(diff, cfg.MaxDiffBytes)
+		}
+	}
+	files, failed := gatherAgentCodeContext(ctx, cfg, gh, aiClient, systemPrompt, owner, repo, ref, in, target, info, info.IsPR)
+	references := fetchReferences(ctx, gh, owner, repo, extractIssueRefs(target.Body, target.Number, cfg.MaxReferencedIssues))
+	raw, err := aiClient.Generate(ctx, systemPrompt, promptbuilder.BuildAgentAnswerPrompt(in.TriggerAuthor, in.CommandText, info, files, failed, references))
+	if err != nil {
+		return "", fmt.Errorf("agent: answering question: %w", err)
+	}
+	var answer struct {
+		Answer string `json:"answer"`
+	}
+	if err := json.Unmarshal([]byte(stripJSONFence(raw)), &answer); err != nil {
+		return "", fmt.Errorf("agent: parsing answer: %w", err)
+	}
+	if strings.TrimSpace(answer.Answer) == "" {
+		return "", errors.New("agent: model returned an empty answer")
+	}
+	return answer.Answer, nil
+}
+
+func limitDiff(diff string, max int) string {
+	if len(diff) <= max {
+		return diff
+	}
+	return diff[:max] + "\n... (diff truncated) ...\n"
 }
 
 // runAgentCreateIssue implements a "create_issue" command: draft a new
@@ -299,16 +327,13 @@ func runAgentCreatePR(ctx context.Context, cfg *config.Config, gh *ghclient.Clie
 
 	if isPR {
 		if diff, derr := gh.GetPullDiff(ctx, owner, repo, targetNumber); derr == nil {
-			if len(diff) > cfg.MaxDiffBytes {
-				diff = diff[:cfg.MaxDiffBytes] + "\n... (diff truncated to save tokens) ...\n"
-			}
-			targetInfo.Diff = diff
+			targetInfo.Diff = limitDiff(diff, cfg.MaxDiffBytes)
 		} else {
 			log.Printf("agent: could not fetch diff for target PR #%d, continuing without it: %v", targetNumber, derr)
 		}
 	}
 
-	files, failedFiles := gatherAgentCodeContext(ctx, cfg, gh, aiClient, systemPrompt, owner, repo, baseBranch, in, target, targetInfo, isPR)
+	files, failedFiles := gatherAgentCodeContext(ctx, cfg, gh, aiClient, systemPrompt, owner, repo, baseSHA, in, target, targetInfo, isPR)
 	log.Printf("agent: target #%d: read %d context file(s), %d failed", targetNumber, len(files), len(failedFiles))
 
 	refNumbers := extractIssueRefs(target.Body, targetNumber, cfg.MaxReferencedIssues)
@@ -338,24 +363,32 @@ func runAgentCreatePR(ctx context.Context, cfg *config.Config, gh *ghclient.Clie
 
 	readPaths := make(map[string]bool, len(files))
 	for _, f := range files {
-		readPaths[f.Path] = true
+		if !f.Truncated {
+			readPaths[f.Path] = true
+		}
 	}
 	if ok, reason := sanitizeAgentPatch(patch, cfg.AgentMaxOutputFiles, cfg.AgentMaxOutputBytes, readPaths); !ok {
 		log.Printf("agent: generated patch for #%d rejected by validation: %s", targetNumber, reason)
 		return fmt.Sprintf("The proposed change for #%d was rejected by a safety check, so no PR was opened: %s", targetNumber, reason), nil
 	}
 
-	branch := fmt.Sprintf("%s%d-%d", cfg.AgentBranchPrefix, targetNumber, time.Now().UnixNano())
-	if err := gh.CreateRef(ctx, owner, repo, branch, baseSHA); err != nil {
-		return "", fmt.Errorf("agent: creating branch %q: %w", branch, err)
+	changes, err := prepareAgentTree(ctx, gh, owner, repo, baseSHA, patch.Files)
+	if err != nil {
+		return "", err
 	}
-
+	// Replaying the same event cannot publish another branch or overwrite this one.
+	branchID := sha256.Sum256([]byte(in.commentID))
+	branch := fmt.Sprintf("%s%d-%x", cfg.AgentBranchPrefix, targetNumber, branchID[:8])
 	commitMsg := strings.TrimSpace(patch.CommitMessage)
 	if commitMsg == "" {
-		commitMsg = "ai-agent: " + strings.TrimSpace(patch.Title)
+		commitMsg = fmt.Sprintf("Propose a change for #%d", targetNumber)
 	}
-	if err := applyAgentFileChanges(ctx, gh, owner, repo, branch, commitMsg, patch.Files); err != nil {
-		return "", err
+	commitSHA, err := gh.CreateCodeCommit(ctx, owner, repo, baseSHA, commitMsg, changes)
+	if err != nil {
+		return "", fmt.Errorf("agent: creating proposal commit: %w", err)
+	}
+	if err := gh.CreateRef(ctx, owner, repo, branch, commitSHA); err != nil {
+		return "", fmt.Errorf("agent: creating proposal branch: %w", err)
 	}
 
 	title := strings.TrimSpace(patch.Title)
@@ -366,58 +399,55 @@ func runAgentCreatePR(ctx context.Context, cfg *config.Config, gh *ghclient.Clie
 
 	prNumber, prURL, err := gh.CreatePullRequest(ctx, owner, repo, title, prBody, branch, baseBranch)
 	if err != nil {
-		return "", fmt.Errorf("agent: opening pull request: %w", err)
+		return "", fmt.Errorf("agent: opening draft PR from %s (proposal commit %s): %w", branch, commitSHA, err)
 	}
 
 	log.Printf("agent: opened PR #%d (%s) for target #%d, requested by @%s", prNumber, prURL, targetNumber, in.TriggerAuthor)
 	return fmt.Sprintf("Opened #%d proposing a change for #%d: **%s**\n\n%s", prNumber, targetNumber, title, prURL), nil
 }
 
-// gatherAgentCodeContext decides which repository files to show the model
-// before it proposes a change: a PR target's own changed-files list (exact,
-// no guessing needed); otherwise paths the issue/command text cites
-// explicitly; and only if that comes up empty, a repo-tree-guided AI
-// selection (selectAgentFilesFromTree) as a last resort. All three paths
-// converge on the same fetchFiles call, so the result is always capped at
-// AgentMaxContextFiles/MaxFileBytes.
+// gatherAgentCodeContext combines explicit citations and PR paths, with tree discovery as a fallback.
 func gatherAgentCodeContext(ctx context.Context, cfg *config.Config, gh *ghclient.Client, aiClient *ai.Client, systemPrompt, owner, repo, baseBranch string, in AgentTrigger, target *ghclient.Issue, targetInfo promptbuilder.AgentTargetInfo, isPR bool) (files []promptbuilder.FileSnippet, failed []string) {
-	var paths []string
+	paths := extractFilePaths(in.CommandText + "\n" + target.Body)
 	if isPR {
 		pf, err := gh.ListPullFiles(ctx, owner, repo, target.Number)
 		if err != nil {
-			log.Printf("agent: could not list changed files for target PR #%d, continuing with zero context files: %v", target.Number, err)
+			log.Printf("agent: could not list changed files for PR #%d: %v", target.Number, err)
 		}
 		for _, f := range pf {
-			if f.Status == "removed" {
-				continue // nothing to read on the default branch
-			}
-			paths = append(paths, f.Filename)
-		}
-	} else {
-		paths = extractFilePaths(target.Body + "\n" + in.CommandText)
-		if len(paths) == 0 {
-			treePaths, err := selectAgentFilesFromTree(ctx, cfg, gh, aiClient, systemPrompt, owner, repo, baseBranch, in.TriggerAuthor, in.CommandText, targetInfo)
-			if err != nil {
-				log.Printf("agent: repo-tree file selection failed, continuing with zero context files: %v", err)
-			} else {
-				paths = treePaths
+			if f.Status != "removed" {
+				paths = append(paths, f.Filename)
 			}
 		}
 	}
-	if len(paths) > cfg.AgentMaxContextFiles {
-		paths = paths[:cfg.AgentMaxContextFiles]
-	}
-	return fetchFiles(ctx, gh, owner, repo, baseBranch, paths, cfg.AgentMaxContextFiles, cfg.MaxFileBytes)
+	return discoverCodeContext(ctx, gh, aiClient, systemPrompt, owner, repo, baseBranch, in, targetInfo, paths, cfg.AgentMaxContextFiles, cfg.MaxFileBytes, cfg.AgentMaxTreeEntries)
 }
 
-// selectAgentFilesFromTree is the fallback used only when a "create_pr"
-// command's target issue cites no specific file path at all: list the
-// repo's files (path only, no content, capped at AgentMaxTreeEntries,
-// noisy paths like lockfiles/vendored code filtered out — see
-// isLikelyNoise), and ask the model to pick a handful worth reading in
-// full. The model's answer is never trusted outright — only paths that
-// were actually in the candidate list survive.
-func selectAgentFilesFromTree(ctx context.Context, cfg *config.Config, gh *ghclient.Client, aiClient *ai.Client, systemPrompt, owner, repo, baseBranch, triggerAuthor, commandText string, targetInfo promptbuilder.AgentTargetInfo) ([]string, error) {
+// discoverCodeContext falls back to tree search when explicit paths are absent or all fail.
+func discoverCodeContext(ctx context.Context, gh *ghclient.Client, aiClient *ai.Client, systemPrompt, owner, repo, ref string, in AgentTrigger, info promptbuilder.AgentTargetInfo, paths []string, maxFiles, maxBytes, maxEntries int) (files []promptbuilder.FileSnippet, failed []string) {
+	files, failed = fetchFiles(ctx, gh, owner, repo, ref, paths, maxFiles, maxBytes)
+	if len(files) != 0 {
+		return files, failed
+	}
+	if ref == "" {
+		meta, err := gh.GetRepository(ctx, owner, repo)
+		if err != nil {
+			log.Printf("code discovery: fetching repository: %v", err)
+			return files, failed
+		}
+		ref = meta.DefaultBranch
+	}
+	selected, err := selectAgentFilesFromTree(ctx, gh, aiClient, systemPrompt, owner, repo, ref, in.TriggerAuthor, in.CommandText, info, maxFiles, maxBytes, maxEntries)
+	if err != nil {
+		log.Printf("code discovery: %v", err)
+		return files, failed
+	}
+	files, missing := fetchFiles(ctx, gh, owner, repo, ref, selected, maxFiles, maxBytes)
+	return files, append(failed, missing...)
+}
+
+// selectAgentFilesFromTree lets the model choose from bounded, ranked repository paths.
+func selectAgentFilesFromTree(ctx context.Context, gh *ghclient.Client, aiClient *ai.Client, systemPrompt, owner, repo, baseBranch, triggerAuthor, commandText string, targetInfo promptbuilder.AgentTargetInfo, maxFiles, maxBytes, maxEntries int) ([]string, error) {
 	entries, truncated, err := gh.GetTree(ctx, owner, repo, baseBranch)
 	if err != nil {
 		return nil, fmt.Errorf("listing repository tree: %w", err)
@@ -428,19 +458,17 @@ func selectAgentFilesFromTree(ctx context.Context, cfg *config.Config, gh *ghcli
 
 	var candidates []string
 	for _, e := range entries {
-		if e.Type != "blob" || isLikelyNoise(e.Path) {
+		if e.Type != "blob" || e.Mode == "120000" || e.Size > maxBytes || !readableCodePath(e.Path) || isLikelyNoise(e.Path) {
 			continue
 		}
 		candidates = append(candidates, e.Path)
-		if len(candidates) >= cfg.AgentMaxTreeEntries {
-			break
-		}
 	}
 	if len(candidates) == 0 {
 		return nil, nil
 	}
+	candidates = rankSourcePaths(candidates, targetInfo.Title+" "+commandText, maxEntries)
 
-	prompt := promptbuilder.BuildAgentFileSelectionPrompt(triggerAuthor, commandText, targetInfo, candidates, cfg.AgentMaxContextFiles)
+	prompt := promptbuilder.BuildAgentFileSelectionPrompt(triggerAuthor, commandText, targetInfo, candidates, maxFiles)
 	raw, err := aiClient.Generate(ctx, systemPrompt, prompt)
 	if err != nil {
 		return nil, fmt.Errorf("gemini file-selection request: %w", err)
@@ -463,17 +491,31 @@ func selectAgentFilesFromTree(ctx context.Context, cfg *config.Config, gh *ghcli
 	return out, nil
 }
 
-// sanitizeAgentPatch is the last line of defense before anything from
-// patch is committed: it enforces the file-count and total-byte caps, and
-// for EACH file, cleans and validates the path (agentPathAllowed) and
-// checks the action makes sense given what the model was actually shown —
-// "update"/"delete" are only accepted for a path in readPaths (the files
-// this run actually fetched and displayed to the model); "create" is
-// re-labeled to "update" if it names a path that WAS shown (a harmless
-// mislabel, not worth rejecting the whole patch over). On success it
-// mutates patch.Files[i].Path in place to the cleaned form. Returns
-// ok=false with a human-readable reason (safe to show a maintainer
-// directly — it never echoes model output verbatim) on the first problem.
+func rankSourcePaths(paths []string, query string, limit int) []string {
+	words := func(text string) []string {
+		return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		})
+	}
+	terms := make(map[string]bool)
+	for _, word := range words(query) {
+		if len(word) >= 3 {
+			terms[word] = true
+		}
+	}
+	scores := make(map[string]int, len(paths))
+	for _, p := range paths {
+		for _, word := range words(p) {
+			if terms[word] {
+				scores[p]++
+			}
+		}
+	}
+	slices.SortStableFunc(paths, func(a, b string) int { return cmp.Compare(scores[b], scores[a]) })
+	return paths[:min(limit, len(paths))]
+}
+
+// sanitizeAgentPatch checks output size, paths and whether edits have full source context.
 func sanitizeAgentPatch(patch *model.AgentPatch, maxFiles, maxBytes int, readPaths map[string]bool) (ok bool, reason string) {
 	if len(patch.Files) == 0 {
 		return false, "no files were proposed"
@@ -494,12 +536,17 @@ func sanitizeAgentPatch(patch *model.AgentPatch, maxFiles, maxBytes int, readPat
 		if seen[cleaned] {
 			return false, fmt.Sprintf("path %q is listed more than once", cleaned)
 		}
+		for other := range seen {
+			if strings.HasPrefix(cleaned, other+"/") || strings.HasPrefix(other, cleaned+"/") {
+				return false, "the proposed files have conflicting paths"
+			}
+		}
 		seen[cleaned] = true
 
 		switch fc.Action {
 		case "create":
 			if readPaths[cleaned] {
-				fc.Action = "update" // model saw this file — treat as an edit, not a fresh create
+				return false, fmt.Sprintf("path %q already exists; use update", cleaned)
 			}
 		case "update", "delete":
 			if !readPaths[cleaned] {
@@ -516,69 +563,77 @@ func sanitizeAgentPatch(patch *model.AgentPatch, maxFiles, maxBytes int, readPat
 	return true, ""
 }
 
-// agentPathAllowed cleans and validates one repository-relative path
-// (forward slashes only, matching the GitHub API — never an OS path, and
-// never run through path/filepath, which would behave differently on a
-// non-Unix runner). Rejects anything absolute, anything that escapes the
-// repo root once cleaned, and anything under agentDeniedPathPrefixes.
+// agentPathAllowed validates one repository-relative path and protects automation files.
 func agentPathAllowed(raw string) (cleaned string, ok bool, reason string) {
-	p := strings.TrimSpace(raw)
-	p = strings.ReplaceAll(p, "\\", "/")
-	if p == "" {
-		return "", false, "empty path"
+	lower := strings.ToLower(raw)
+	if !readableCodePath(raw) {
+		return "", false, "invalid or sensitive repository path"
 	}
-	if strings.HasPrefix(p, "/") {
-		return "", false, fmt.Sprintf("%q is an absolute path", raw)
-	}
-	cp := path.Clean(p)
-	if cp == "." || cp == ".." || strings.HasPrefix(cp, "../") {
-		return "", false, fmt.Sprintf("%q escapes the repository root", raw)
-	}
-	lower := strings.ToLower(cp)
 	for _, denied := range agentDeniedPathPrefixes {
-		if strings.HasPrefix(lower, denied) {
-			return "", false, fmt.Sprintf("%q is under a directory the agent is never allowed to modify (%s)", cp, denied)
+		if lower == denied || strings.HasPrefix(lower, denied+"/") {
+			return "", false, "repository configuration paths are protected"
 		}
 	}
-	return cp, true, ""
+	switch lower {
+	case "action.yml", "action.yaml", "jenkinsfile", ".gitlab-ci.yml", ".travis.yml", "azure-pipelines.yml":
+		return "", false, "automation entry points are protected"
+	}
+	return raw, true, ""
 }
 
-// applyAgentFileChanges commits every file in files onto branch, one
-// Contents-API write per file (see ghclient.PutFileContentOnBranch's doc
-// comment on why this bot uses the Contents API rather than the Git Data
-// API's blob/tree/commit sequence). Called only after sanitizeAgentPatch
-// has validated every path/action — this function trusts its input.
-func applyAgentFileChanges(ctx context.Context, gh *ghclient.Client, owner, repo, branch, commitMsg string, files []model.AgentFileChange) error {
-	for _, fc := range files {
-		if fc.Action == "delete" {
-			_, sha, found, err := gh.GetFileContentWithSHA(ctx, owner, repo, fc.Path, branch)
-			if err != nil {
-				return fmt.Errorf("agent: checking %q before delete: %w", fc.Path, err)
-			}
-			if !found {
-				log.Printf("agent: skipping delete of %q — already absent on %s", fc.Path, branch)
-				continue
-			}
-			if err := gh.DeleteFileContent(ctx, owner, repo, fc.Path, commitMsg, sha, branch); err != nil {
-				return fmt.Errorf("agent: deleting %q: %w", fc.Path, err)
-			}
-			continue
-		}
-
-		// "create" or "update" (sanitizeAgentPatch already rejected any
-		// other value).
-		_, sha, found, err := gh.GetFileContentWithSHA(ctx, owner, repo, fc.Path, branch)
-		if err != nil {
-			return fmt.Errorf("agent: checking existing content of %q: %w", fc.Path, err)
-		}
-		if !found {
-			sha = ""
-		}
-		if err := gh.PutFileContentOnBranch(ctx, owner, repo, fc.Path, commitMsg, []byte(fc.Content), sha, branch); err != nil {
-			return fmt.Errorf("agent: writing %q: %w", fc.Path, err)
+func readableCodePath(p string) bool {
+	if p == "" || strings.HasPrefix(p, "/") || path.Clean(p) != p ||
+		strings.ContainsAny(p, "\\:%") || strings.ContainsFunc(p, unicode.IsControl) {
+		return false
+	}
+	for _, part := range strings.Split(strings.ToLower(p), "/") {
+		if part == "." || part == ".." || part == ".git" || part == ".ssh" || part == ".aws" ||
+			part == ".env" || strings.HasPrefix(part, ".env.") ||
+			strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".key") {
+			return false
 		}
 	}
-	return nil
+	return true
+}
+
+func prepareAgentTree(ctx context.Context, gh *ghclient.Client, owner, repo, baseSHA string, files []model.AgentFileChange) ([]ghclient.TreeChange, error) {
+	entries, truncated, err := gh.GetTree(ctx, owner, repo, baseSHA)
+	if err != nil {
+		return nil, fmt.Errorf("agent: checking the base tree: %w", err)
+	}
+	if truncated {
+		return nil, errors.New("agent: cannot validate changes against a truncated repository tree")
+	}
+	existing := make(map[string]ghclient.TreeEntry, len(entries))
+	for _, entry := range entries {
+		existing[entry.Path] = entry
+	}
+	var changes []ghclient.TreeChange
+	for _, file := range files {
+		entry, found := existing[file.Path]
+		mode := "100644"
+		if strings.Contains(file.Content, "\x00") {
+			return nil, fmt.Errorf("agent: %q contains binary data", file.Path)
+		}
+		if file.Action == "create" {
+			if found {
+				return nil, fmt.Errorf("agent: refusing to create existing path %q", file.Path)
+			}
+		} else {
+			if !found || (entry.Mode != "100644" && entry.Mode != "100755") {
+				return nil, fmt.Errorf("agent: %q is not a regular file in the base commit", file.Path)
+			}
+			mode = entry.Mode
+		}
+		for parent := path.Dir(file.Path); parent != "."; parent = path.Dir(parent) {
+			if entry, found := existing[parent]; found && entry.Type != "tree" {
+				return nil, fmt.Errorf("agent: parent %q is not a directory", parent)
+			}
+		}
+		change := ghclient.TreeChange{Path: file.Path, Mode: mode, Content: file.Content, Delete: file.Action == "delete"}
+		changes = append(changes, change)
+	}
+	return changes, nil
 }
 
 // formatAgentPRBody builds the new PR's description: the model's own
@@ -616,24 +671,10 @@ func stripJSONFence(raw string) string {
 	return strings.TrimSpace(cleaned)
 }
 
-func parseAgentIntent(raw string) (*model.AgentIntent, error) {
-	var v model.AgentIntent
-	if err := json.Unmarshal([]byte(stripJSONFence(raw)), &v); err != nil {
-		return nil, fmt.Errorf("failed to parse the model's JSON intent: %w (raw response: %s)", err, truncateForLog(raw))
-	}
-	v.Action = strings.ToLower(strings.TrimSpace(v.Action))
-	switch v.Action {
-	case "create_pr", "create_issue":
-	default:
-		v.Action = "unclear"
-	}
-	return &v, nil
-}
-
 func parseAgentFileSelection(raw string) (*model.AgentFileSelection, error) {
 	var v model.AgentFileSelection
 	if err := json.Unmarshal([]byte(stripJSONFence(raw)), &v); err != nil {
-		return nil, fmt.Errorf("failed to parse the model's JSON file selection: %w (raw response: %s)", err, truncateForLog(raw))
+		return nil, fmt.Errorf("failed to parse the model's JSON file selection: %w", err)
 	}
 	return &v, nil
 }
@@ -644,7 +685,7 @@ func parseAgentFileSelection(raw string) (*model.AgentFileSelection, error) {
 func parseAgentPatch(raw string) (*model.AgentPatch, error) {
 	var v model.AgentPatch
 	if err := json.Unmarshal([]byte(stripJSONFence(raw)), &v); err != nil {
-		return nil, fmt.Errorf("failed to parse the model's JSON patch: %w (raw response: %s)", err, truncateForLog(raw))
+		return nil, fmt.Errorf("failed to parse the model's JSON patch: %w", err)
 	}
 	if v.Moderation == nil {
 		v.Moderation = &model.ModerationFlag{}
@@ -660,7 +701,7 @@ func parseAgentPatch(raw string) (*model.AgentPatch, error) {
 func parseAgentIssueDraft(raw string) (*model.AgentIssueDraft, error) {
 	var v model.AgentIssueDraft
 	if err := json.Unmarshal([]byte(stripJSONFence(raw)), &v); err != nil {
-		return nil, fmt.Errorf("failed to parse the model's JSON issue draft: %w (raw response: %s)", err, truncateForLog(raw))
+		return nil, fmt.Errorf("failed to parse the model's JSON issue draft: %w", err)
 	}
 	if v.Moderation == nil {
 		v.Moderation = &model.ModerationFlag{}

@@ -12,11 +12,23 @@ import (
 	"time"
 )
 
+// IssueMetadataRule maps a validated triage label to existing GitHub issue metadata.
+type IssueMetadataRule struct {
+	Type   string                    `json:"type"`
+	Fields map[int64]json.RawMessage `json:"fields"`
+}
+
 // Config holds everything needed for one bot run (one event = one run).
 type Config struct {
-	GitHubToken   string
-	GeminiAPIKeys []string
-	GeminiModel   string
+	GitHubToken        string
+	GeminiAPIKeys      []string
+	GeminiModel        string
+	GeminiAgentModel   string
+	GeminiReviewModel  string
+	IssueCodeDiscovery bool
+	IssueMetadata      map[string]IssueMetadataRule
+	BotLogin           string
+	AgentMode          string
 
 	// Retry-with-backoff on Gemini rate-limit/transient errors (429,
 	// RESOURCE_EXHAUSTED, 503, etc.): the same key is retried up to
@@ -410,7 +422,24 @@ func Load() (*Config, error) {
 		c.GeminiAPIKeys = c.GeminiAPIKeys[:100]
 	}
 
-	c.GeminiModel = envDefault("GEMINI_MODEL", "gemini-3.5-flash-lite")
+	c.GeminiModel = envDefault("GEMINI_MODEL", "gemini-flash-latest")
+	c.GeminiAgentModel = envDefault("GEMINI_AGENT_MODEL", c.GeminiModel)
+	c.GeminiReviewModel = envDefault("GEMINI_REVIEW_MODEL", c.GeminiModel)
+	c.IssueCodeDiscovery, err = strconv.ParseBool(envDefault("ISSUE_CODE_DISCOVERY", "false"))
+	if err != nil {
+		return nil, fmt.Errorf("ISSUE_CODE_DISCOVERY: %w", err)
+	}
+	c.IssueMetadata, err = parseIssueMetadata(os.Getenv("ISSUE_METADATA"))
+	if err != nil {
+		return nil, fmt.Errorf("ISSUE_METADATA: %w", err)
+	}
+	c.BotLogin = envDefault("BOT_LOGIN", "github-actions[bot]")
+	c.AgentMode = strings.TrimSpace(envDefault("AGENT_MODE", "comment"))
+	switch c.AgentMode {
+	case "comment", "propose":
+	default:
+		return nil, errors.New("AGENT_MODE must be comment or propose")
+	}
 
 	c.GeminiMaxRetries, err = strconv.Atoi(envDefault("GEMINI_MAX_RETRIES", "3"))
 	if err != nil {
@@ -684,7 +713,7 @@ func Load() (*Config, error) {
 		c.AgentSpamThreshold = 1
 	}
 
-	c.AgentStatePath = envDefault("AGENT_STATE_PATH", ".github/ai-triage/agent-state.json")
+	c.AgentStatePath = strings.TrimSpace(os.Getenv("AGENT_STATE_PATH"))
 
 	// Commit review: OFF unless explicitly enabled — see the doc comment
 	// on Config.CommitReviewEnabled. Other COMMIT_REVIEW_* values are

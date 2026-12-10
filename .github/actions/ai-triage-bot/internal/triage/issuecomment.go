@@ -106,7 +106,7 @@ func handleAgentCommentTrigger(ctx context.Context, cfg *config.Config, gh *ghcl
 	// 4. Idempotency — per TRIGGERING COMMENT, not per issue/PR: the same
 	// thread can legitimately receive several independent agent commands
 	// over its life (see agentMarkerPrefix's doc comment in agent.go).
-	already, err := commentsContainMarker(ctx, gh, owner, repo, number, agentMarker(triggerCommentID))
+	already, err := commentsContainMarker(ctx, gh, cfg.BotLogin, owner, repo, number, agentMarker(triggerCommentID))
 	if err != nil {
 		return fmt.Errorf("checking prior comments: %w", err)
 	}
@@ -123,16 +123,18 @@ func handleAgentCommentTrigger(ctx context.Context, cfg *config.Config, gh *ghcl
 	// file path) with the Discussions feature, but its own state file
 	// (Config.AgentStatePath) and its own threshold, since "how often has
 	// this person asked the agent to write code" is a different question.
-	rateCount, err := discussionstate.RecordTrigger(ctx, gh, owner, repo, cfg.AgentStatePath, triggerAuthor, cfg.AgentSpamWindow, time.Now())
-	if err != nil {
-		log.Printf("issue/PR #%d: agent trigger rate could not be persisted, failing open (allowing this trigger through): %v", number, err)
-	} else if rateCount > cfg.AgentSpamThreshold {
-		log.Printf("issue/PR #%d: @%s has triggered the agent %d times in the last %s (threshold %d) — rate-limited, skipping AI", number, triggerAuthor, rateCount, cfg.AgentSpamWindow, cfg.AgentSpamThreshold)
-		reply := formatAgentReply(
-			fmt.Sprintf("@%s has triggered this agent more than %d times in the last %s — rate-limited to protect the run's AI/API budget. Try again once the window rolls over, or adjust `agent-spam-threshold`/`agent-spam-window-minutes` in the workflow config if this is a false positive.", triggerAuthor, cfg.AgentSpamThreshold, humanizeDuration(cfg.AgentSpamWindow)),
-			triggerCommentID,
-		)
-		return gh.CreateComment(ctx, owner, repo, number, reply)
+	if action, _ := agentCommand(commandText); cfg.AgentMode == "propose" && action != "comment" && cfg.AgentStatePath != "" {
+		rateCount, err := discussionstate.RecordTrigger(ctx, gh, owner, repo, cfg.AgentStatePath, triggerAuthor, cfg.AgentSpamWindow, time.Now())
+		if err != nil {
+			log.Printf("issue/PR #%d: agent trigger rate could not be persisted, failing open (allowing this trigger through): %v", number, err)
+		} else if rateCount > cfg.AgentSpamThreshold {
+			log.Printf("issue/PR #%d: @%s has triggered the agent %d times in the last %s (threshold %d) — rate-limited, skipping AI", number, triggerAuthor, rateCount, cfg.AgentSpamWindow, cfg.AgentSpamThreshold)
+			reply := formatAgentReply(
+				fmt.Sprintf("@%s has triggered this agent more than %d times in the last %s — rate-limited to protect the run's AI/API budget. Try again once the window rolls over, or adjust `agent-spam-threshold`/`agent-spam-window-minutes` in the workflow config if this is a false positive.", triggerAuthor, cfg.AgentSpamThreshold, humanizeDuration(cfg.AgentSpamWindow)),
+				triggerCommentID,
+			)
+			return gh.CreateComment(ctx, owner, repo, number, reply)
+		}
 	}
 
 	// 6. Run the actual command and post whatever it returns.
@@ -180,15 +182,8 @@ func agentAuthorAllowed(ctx context.Context, cfg *config.Config, gh *ghclient.Cl
 // already contains target — the issue/PR-comment analog of
 // discussionAlreadyAnswered, used for the agent feature's per-trigger
 // idempotency check.
-func commentsContainMarker(ctx context.Context, gh *ghclient.Client, owner, repo string, number int, target string) (bool, error) {
-	comments, err := gh.ListComments(ctx, owner, repo, number)
-	if err != nil {
-		return false, err
-	}
-	for _, c := range comments {
-		if strings.Contains(c.Body, target) {
-			return true, nil
-		}
-	}
-	return false, nil
+func commentsContainMarker(ctx context.Context, gh *ghclient.Client, botLogin, owner, repo string, number int, target string) (bool, error) {
+	return gh.MatchIssueComment(ctx, owner, repo, number, func(c ghclient.Comment) bool {
+		return hasBotMarker(c.User.Login, botLogin, c.Body, target)
+	})
 }

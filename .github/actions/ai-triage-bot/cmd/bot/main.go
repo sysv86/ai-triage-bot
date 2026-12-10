@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"log"
+	"os"
 	"time"
 
 	"aitriage/internal/ai"
@@ -49,6 +50,9 @@ func main() {
 	gh := ghclient.New(cfg.GitHubToken, cfg.MaxAPICalls)
 	aiClient := ai.NewWithRetry(cfg.GeminiAPIKeys, cfg.GeminiModel, cfg.GeminiMaxRetries, cfg.GeminiRetryBaseDelay, cfg.GeminiRetryMaxDelay)
 
+	agentAI := aiClient.WithModel(cfg.GeminiAgentModel)
+	reviewAI := aiClient.WithModel(cfg.GeminiReviewModel)
+
 	// modGH is the elevated-permission client for real issue deletion and
 	// user blocking (see internal/triage/moderation.go for exactly why a
 	// second, separate token is needed for this and GITHUB_TOKEN never
@@ -70,22 +74,24 @@ func main() {
 	case "issues":
 		handleErr = triage.HandleIssue(ctx, cfg, gh, modGH, aiClient, event)
 	case "pull_request", "pull_request_target":
-		handleErr = triage.HandlePullRequest(ctx, cfg, gh, modGH, aiClient, event)
+		handleErr = triage.HandlePullRequest(ctx, cfg, gh, modGH, reviewAI, event)
 	case "discussion_comment":
-		handleErr = triage.HandleDiscussionComment(ctx, cfg, gh, modGH, aiClient, event)
+		handleErr = triage.HandleDiscussionComment(ctx, cfg, gh, modGH, reviewAI, agentAI, event)
 	case "issue_comment":
 		// Agent-command and workflow-dispatch handlers (see
 		// HandleIssueComment's doc comment). modGH is threaded through
 		// only for signature symmetry with the other handlers — neither
 		// feature ever deletes/blocks anything, so the elevated
 		// moderation token is unused here.
-		handleErr = triage.HandleIssueComment(ctx, cfg, gh, modGH, aiClient, event)
+		handleErr = triage.HandleIssueComment(ctx, cfg, gh, modGH, agentAI, event)
+	case "workflow_dispatch":
+		handleErr = triage.HandleCommitReviewDispatch(ctx, cfg, gh, reviewAI, event, os.Getenv("GITHUB_RUN_ID"))
 	case "commit_comment":
 		// The commit-review feature (internal/triage/commitcomment.go) —
 		// off unless cfg.CommitReviewEnabled. modGH is threaded through
 		// only for signature symmetry with the other handlers: a commit
 		// review never deletes/blocks anything.
-		handleErr = triage.HandleCommitComment(ctx, cfg, gh, modGH, aiClient, event)
+		handleErr = triage.HandleCommitComment(ctx, cfg, gh, modGH, reviewAI, event)
 	default:
 		log.Printf("event %q is not supported, nothing to do", cfg.EventName)
 		return

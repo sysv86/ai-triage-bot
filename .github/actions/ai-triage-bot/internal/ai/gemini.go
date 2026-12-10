@@ -50,7 +50,7 @@ type ImagePart struct {
 
 // New creates a client with the default retry settings (3 extra attempts
 // per key, exponential backoff from 2s up to a 20s cap). keys is a list of
-// 1..100 API keys, model is the model id, e.g. "gemini-3.5-flash-lite".
+// 1..100 API keys, model is the model id, e.g. "gemini-flash-latest".
 func New(keys []string, model string) *Client {
 	return NewWithRetry(keys, model, defaultMaxRetries, defaultBaseDelay, defaultMaxDelay)
 }
@@ -72,6 +72,16 @@ func NewWithRetry(keys []string, model string, maxRetries int, baseDelay, maxDel
 	return &Client{keys: keys, model: model, maxRetries: maxRetries, baseDelay: baseDelay, maxDelay: maxDelay}
 }
 
+// WithModel returns a client with the same retry policy and keys for another task.
+func (c *Client) WithModel(model string) *Client {
+	if model == "" || model == c.model {
+		return c
+	}
+	client := *c
+	client.model = model
+	return &client
+}
+
 // defaultMaxOutputTokens is the response budget for every call EXCEPT
 // GenerateCode: the other flows (triage verdicts, discussion answers,
 // agent-intent classification, agent file selection) return small, bounded
@@ -91,7 +101,7 @@ func (c *Client) Generate(ctx context.Context, systemPrompt, userPrompt string) 
 
 // GenerateWithImages is the same as Generate, but also passes the model any
 // screenshots (multimodal input) the user attached to the issue/PR.
-// gemini-3.5-flash-lite and the rest of the Gemini 3.x line accept images
+// gemini-flash-latest and the rest of the Gemini 3.x line accept images
 // natively in the same request as text.
 func (c *Client) GenerateWithImages(ctx context.Context, systemPrompt, userPrompt string, images []ImagePart) (string, error) {
 	return c.generate(ctx, systemPrompt, userPrompt, images, defaultMaxOutputTokens)
@@ -238,6 +248,14 @@ func (c *Client) tryOnce(ctx context.Context, apiKey, systemPrompt, userPrompt s
 		return "", err
 	}
 
+	if resp == nil {
+		return "", errors.New("gemini returned no response")
+	}
+	for _, candidate := range resp.Candidates {
+		if candidate != nil && candidate.FinishReason == genai.FinishReasonMaxTokens {
+			return "", errors.New("gemini response exceeded the output token budget")
+		}
+	}
 	text := resp.Text()
 	if strings.TrimSpace(text) == "" {
 		return "", errors.New("model returned an empty response")

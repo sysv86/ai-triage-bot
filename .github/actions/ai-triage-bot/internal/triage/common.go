@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"aitriage/internal/ai"
 	"aitriage/internal/attachments"
@@ -36,11 +36,11 @@ type prompts struct {
 }
 
 func loadPrompts(cfg *config.Config) (*prompts, error) {
-	repoContext, err := os.ReadFile(filepath.Join(cfg.Workspace, cfg.RepoContextPath))
+	repoContext, err := readWorkspaceFile(cfg, cfg.RepoContextPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w (this is system prompt #1 — the repo description, it's required)", cfg.RepoContextPath, err)
 	}
-	instructions, err := os.ReadFile(filepath.Join(cfg.Workspace, cfg.InstructionsPath))
+	instructions, err := readWorkspaceFile(cfg, cfg.InstructionsPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w (this is system prompt #2 — instructions/tone)", cfg.InstructionsPath, err)
 	}
@@ -49,7 +49,7 @@ func loadPrompts(cfg *config.Config) (*prompts, error) {
 	// up yet (or deleted it) just gets no canned-pattern section, not a
 	// failed run.
 	var templates string
-	templatesData, err := os.ReadFile(filepath.Join(cfg.Workspace, cfg.TemplatesPath))
+	templatesData, err := readWorkspaceFile(cfg, cfg.TemplatesPath)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			return nil, fmt.Errorf("reading %s: %w (this is system prompt #3 — optional canned patterns)", cfg.TemplatesPath, err)
@@ -59,12 +59,12 @@ func loadPrompts(cfg *config.Config) (*prompts, error) {
 		templates = string(templatesData)
 	}
 
-	labelsData, err := os.ReadFile(filepath.Join(cfg.Workspace, cfg.LabelsConfigPath))
+	labelsData, err := readWorkspaceFile(cfg, cfg.LabelsConfigPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", cfg.LabelsConfigPath, err)
 	}
 	var lc model.LabelsConfig
-	if err := json.Unmarshal(labelsData, &lc); err != nil {
+	if err := json.Unmarshal([]byte(labelsData), &lc); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", cfg.LabelsConfigPath, err)
 	}
 
@@ -90,16 +90,15 @@ func (p *prompts) systemPrompt() string {
 	return sp
 }
 
-// readWorkspaceFile reads a file relative to cfg.Workspace — a small shared
-// helper for the agent flow's own prompt loader (loadAgentPrompts in
-// agent.go); loadPrompts/loadDiscussionPrompts predate it and inline the
-// same os.ReadFile+filepath.Join themselves.
+// readWorkspaceFile confines prompt and config reads to the trusted checkout.
 func readWorkspaceFile(cfg *config.Config, relPath string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(cfg.Workspace, relPath))
+	root, err := os.OpenRoot(cfg.Workspace)
 	if err != nil {
 		return "", err
 	}
-	return string(data), nil
+	defer root.Close()
+	data, err := root.ReadFile(relPath)
+	return string(data), err
 }
 
 func filterLabels(lc *model.LabelsConfig, kind string) []model.LabelDef {
@@ -160,7 +159,7 @@ func parseVerdict(raw string) (*model.AIVerdict, error) {
 
 	var v model.AIVerdict
 	if err := json.Unmarshal([]byte(cleaned), &v); err != nil {
-		return nil, fmt.Errorf("failed to parse the model's JSON verdict: %w (raw response: %s)", err, truncateForLog(raw))
+		return nil, fmt.Errorf("failed to parse the model's JSON verdict: %w", err)
 	}
 	v.Verdict = strings.ToLower(strings.TrimSpace(v.Verdict))
 
@@ -214,14 +213,6 @@ func parseVerdict(raw string) (*model.AIVerdict, error) {
 	return &v, nil
 }
 
-func truncateForLog(s string) string {
-	const max = 800
-	if len(s) <= max {
-		return s
-	}
-	return s[:max] + "...(truncated for logging)"
-}
-
 // mandatoryNote is appended to EVERY bot comment, added here in code
 // rather than in the system prompt: the model might ignore the prompt (or
 // be talked into ignoring it via the issue/PR text itself), while this
@@ -272,17 +263,12 @@ func attachmentScreeningNote(rejected []promptbuilder.RejectedAttachment) string
 
 // alreadyProcessed checks whether the bot already commented on this
 // issue/PR — this is the "after 1 comment, do nothing else" mechanism.
-func alreadyProcessed(ctx context.Context, gh *ghclient.Client, owner, repo string, number int) (bool, error) {
-	comments, err := gh.ListComments(ctx, owner, repo, number)
-	if err != nil {
-		return false, err
-	}
-	for _, c := range comments {
-		if strings.Contains(c.Body, marker) {
-			return true, nil
-		}
-	}
-	return false, nil
+func hasBotMarker(author, botLogin, body, target string) bool {
+	return botLogin != "" && strings.EqualFold(author, botLogin) && strings.HasSuffix(strings.TrimSpace(body), target)
+}
+
+func alreadyProcessed(ctx context.Context, gh *ghclient.Client, botLogin, owner, repo string, number int) (bool, error) {
+	return commentsContainMarker(ctx, gh, botLogin, owner, repo, number, marker)
 }
 
 var (
@@ -299,12 +285,6 @@ func extractFilePaths(body string) []string {
 	add := func(p string) {
 		p = strings.Trim(p, "`\"'()[]{}.,;: \t")
 		p = strings.TrimPrefix(p, "/")
-		// Strip git-diff-style "a/" and "b/" prefixes (e.g. copy-pasted
-		// from a diff or patch) — the Contents API has no such prefix, so
-		// "a/ignis/widgets/button.lua" 404s until stripped down to
-		// "ignis/widgets/button.lua".
-		p = strings.TrimPrefix(p, "a/")
-		p = strings.TrimPrefix(p, "b/")
 		if p == "" || seen[p] {
 			return
 		}
@@ -327,13 +307,22 @@ func extractFilePaths(body string) []string {
 // verified" instead of leaving it indistinguishable from "nothing was cited
 // at all" (see writeFailedFilesSection).
 func fetchFiles(ctx context.Context, gh *ghclient.Client, owner, repo, ref string, paths []string, maxFiles, maxBytes int) (files []promptbuilder.FileSnippet, failed []string) {
+	seen := make(map[string]bool)
 	for _, p := range paths {
-		if len(files) >= maxFiles {
+		if len(seen) >= maxFiles {
 			break
 		}
+		if seen[p] || !readableCodePath(p) {
+			continue
+		}
+		seen[p] = true
 		content, err := gh.GetFileContent(ctx, owner, repo, p, ref)
 		if err != nil {
 			log.Printf("skipping file %q: %v", p, err)
+			failed = append(failed, p)
+			continue
+		}
+		if !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
 			failed = append(failed, p)
 			continue
 		}

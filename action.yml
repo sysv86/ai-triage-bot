@@ -11,13 +11,34 @@ inputs:
   github-token:
     description: 'Token for the GitHub API (usually secrets.GITHUB_TOKEN)'
     required: true
+  bot-login:
+    description: 'GitHub login that posts bot replies, used to verify completed-run markers'
+    required: false
+    default: 'github-actions[bot]'
   gemini-api-keys:
     description: 'One or more Gemini API keys (comma/newline separated, up to 100)'
     required: true
   gemini-model:
     description: 'Gemini model ID'
     required: false
-    default: 'gemini-3.5-flash-lite'
+    default: 'gemini-flash-latest'
+  gemini-agent-model:
+    description: 'Gemini model override for maintainer agent commands'
+    required: false
+  gemini-review-model:
+    description: 'Gemini model override for PRs, discussions and commit reviews'
+    required: false
+  issue-code-discovery:
+    description: 'Find relevant repository files when issue citations are missing or unreadable'
+    required: false
+    default: 'false'
+  issue-metadata:
+    description: 'JSON rules keyed by final issue label, with type names and custom field IDs mapped to values'
+    required: false
+  agent-mode:
+    description: 'comment for code analysis only, propose to also accept explicit draft PR commands'
+    required: false
+    default: 'comment'
   gemini-max-retries:
     description: >
       On a Gemini rate-limit/transient error (429, RESOURCE_EXHAUSTED, 503,
@@ -197,22 +218,7 @@ inputs:
     required: false
     default: '40'
   agent-enabled:
-    description: >
-      OFF by default. Turns on a THIRD feature, separate from issue/PR
-      triage and from GitHub Discussions Q&A: an authorized repo owner or
-      collaborator (verified live via the GitHub API, same check as
-      discussions-enabled) can @-mention agent-trigger in a comment on an
-      issue, a PR, or — if discussions-enabled is ALSO true — a discussion,
-      pointing the bot at a target issue/PR ("make me a PR to fix this
-      issue: #31", "make another issue related to this: #32", "read this
-      PR: #51 and make a better version"), and the bot opens a new PR with
-      a proposed code change, or files a new related issue. Every generated
-      PR is a NEW pull request for human review — nothing is ever
-      auto-merged, and the target issue/PR is never modified. Requires an
-      `issue_comment` trigger in the workflow (see the README) — without
-      it, this input alone does nothing for issue/PR comments (discussion
-      comments only need discussion_comment, already required by
-      discussions-enabled).
+    description: 'Allow verified maintainers to invoke the code-aware agent in comments'
     required: false
     default: 'false'
   agent-trigger:
@@ -270,20 +276,10 @@ inputs:
     required: false
     default: '3'
   agent-state-path:
-    description: 'Path to the JSON file the bot uses to remember per-author agent-trigger timestamps across runs (for the rate limit above)'
+    description: 'Optional path for persistent trigger limits. Writes state to the default branch when set.'
     required: false
-    default: '.github/ai-triage/agent-state.json'
   commit-review-enabled:
-    description: >
-      OFF by default. Turns on a FOURTH feature, separate from issue/PR
-      triage, Discussions Q&A, and the AI Agent: the repository OWNER
-      specifically (verified live via the GitHub API as holding `admin`
-      permission — stricter than the `admin`-or-`write` bar every other
-      feature uses) can comment directly on a commit and @-mention
-      commit-review-trigger ("@github-discussions, rate my commit fix") to
-      get an AI rating of that one commit's message and diff. Requires a
-      `commit_comment` trigger in the workflow (see the README) — without
-      it, this input alone does nothing.
+    description: 'Allow repository admins to request a commit review via workflow_dispatch'
     required: false
     default: 'false'
   commit-review-trigger:
@@ -387,26 +383,25 @@ runs:
   using: 'composite'
   steps:
     - name: Setup Go
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
       with:
-        go-version: '1.26'
+        go-version: '1.27.5'
         cache-dependency-path: ${{ github.action_path }}/.github/actions/ai-triage-bot/go.sum
-
-    - name: Resolve Go dependencies
-      shell: bash
-      working-directory: ${{ github.action_path }}/.github/actions/ai-triage-bot
-      run: |
-        go get google.golang.org/genai@latest
-        go mod tidy
 
     - name: Run AI Triage Bot
       shell: bash
       working-directory: ${{ github.action_path }}/.github/actions/ai-triage-bot
-      run: go run ./cmd/bot
+      run: go run -mod=readonly ./cmd/bot
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        BOT_LOGIN: ${{ inputs.bot-login }}
         GEMINI_API_KEYS: ${{ inputs.gemini-api-keys }}
         GEMINI_MODEL: ${{ inputs.gemini-model }}
+        GEMINI_AGENT_MODEL: ${{ inputs.gemini-agent-model }}
+        GEMINI_REVIEW_MODEL: ${{ inputs.gemini-review-model }}
+        ISSUE_CODE_DISCOVERY: ${{ inputs.issue-code-discovery }}
+        ISSUE_METADATA: ${{ inputs.issue-metadata }}
+        AGENT_MODE: ${{ inputs.agent-mode }}
         GEMINI_MAX_RETRIES: ${{ inputs.gemini-max-retries }}
         GEMINI_RETRY_BASE_DELAY_MS: ${{ inputs.gemini-retry-base-delay-ms }}
         GEMINI_RETRY_MAX_DELAY_MS: ${{ inputs.gemini-retry-max-delay-ms }}

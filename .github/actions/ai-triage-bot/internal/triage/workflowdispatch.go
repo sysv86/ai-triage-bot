@@ -77,7 +77,7 @@ func handleWorkflowDispatchCommentTrigger(ctx context.Context, cfg *config.Confi
 	}
 
 	// 4. Idempotency — per TRIGGERING COMMENT, not per issue/PR.
-	already, err := commentsContainMarker(ctx, gh, owner, repo, number, workflowDispatchMarker(triggerCommentID))
+	already, err := commentsContainMarker(ctx, gh, cfg.BotLogin, owner, repo, number, workflowDispatchMarker(triggerCommentID))
 	if err != nil {
 		return fmt.Errorf("checking prior comments: %w", err)
 	}

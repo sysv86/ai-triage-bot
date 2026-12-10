@@ -22,7 +22,7 @@
 - **Duplicate detection** (on by default) — finds likely duplicates, labels and closes them with a link back to the original.
 - **Antispam & anti-abuse** — floods are closed without ever calling the AI; excessive file-path lists are treated as abuse; an API-call budget acts as a circuit breaker.
 - **Moderation** — doxxing/severe abuse is removed automatically; repeat offenders get blocked (optional elevated `moderation-token` enables real deletion and blocking).
-- **Optional features** (all off by default): GitHub Discussions Q&A, an AI Agent that opens PRs/issues on command, commit review for the repo owner, and owner-triggered `workflow_dispatch` of your own workflows.
+- **Optional features** (all off by default): GitHub Discussions Q&A, a code-aware agent that answers questions and can propose draft PRs, commit review for the repo owner, and owner-triggered `workflow_dispatch` of your own workflows.
 - **Key rotation** — up to 100 Gemini keys, with retries and automatic rotation on rate limits.
 - **Safe by design** — never checks out or executes PR code (works with `pull_request_target`), downloads only from `github.com`, and never trusts webhook content.
 
@@ -46,8 +46,16 @@ on:
     types: [created]
   issue_comment:
     types: [created]
-  commit_comment:
-    types: [created]
+
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Full commit SHA to review
+        required: true
+        type: string
+      question:
+        description: Optional focus for the review
+        type: string
 
 permissions:
   issues: write
@@ -57,14 +65,17 @@ permissions:
   actions: write     # only needed if workflow-dispatch-enabled
 
 concurrency:
-  group: ai-triage-${{ github.event.issue.number || github.event.pull_request.number || github.event.discussion.number || github.event.comment.commit_id }}
+  group: ai-triage-${{ github.event.issue.number || github.event.pull_request.number || github.event.discussion.number || github.event.inputs.commit_sha }}
   cancel-in-progress: false
 
 jobs:
   triage:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
       - uses: sysv86/ai-triage-bot@v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -79,7 +90,7 @@ Every parameter is an input in `action.yml` — full reference there. The most c
 
 | Input | Default | Meaning |
 |---|---|---|
-| `gemini-model` | `gemini-3.5-flash-lite` | Gemini model ID |
+| `gemini-model` | `gemini-flash-latest` | Gemini model ID |
 | `spam-window-minutes` / `spam-threshold` | `60` / `5` | antispam window and threshold |
 | `max-files` | `4` | files the AI reads per analysis |
 | `max-api-calls` | `60` | circuit breaker: max GitHub API calls per run |
@@ -87,7 +98,10 @@ Every parameter is an input in `action.yml` — full reference there. The most c
 | `max-attachments` | `4` | screenshots/files read per analysis (`0` disables) |
 | `moderation-token` | *(empty)* | elevated PAT for real deletion + blocking |
 | `discussions-enabled` | `false` | GitHub Discussions Q&A |
-| `agent-enabled` | `false` | AI Agent (opens PRs/issues on command) |
+| `agent-enabled` | `false` | Allow the agent to respond to verified maintainer mentions |
+| `agent-mode` | `comment` | Use `propose` to allow explicit draft PR and related issue commands |
+| `issue-code-discovery` | `false` | Search the default branch for relevant source files when citations are missing or unreadable |
+| `issue-metadata` | *(empty)* | Map final labels to GitHub issue types and custom field values |
 | `commit-review-enabled` | `false` | commit rating for the repo owner |
 | `workflow-dispatch-enabled` | `false` | owner-triggered workflow dispatch |
 
@@ -96,11 +110,32 @@ Every parameter is an input in `action.yml` — full reference there. The most c
 Triggers are plain-text conventions (not real GitHub @-mentions):
 
 - Discussions Q&A: `@github-discussions, <question>` (owner/collaborator only)
-- AI Agent: `@github-actions, make me a PR to fix this issue: #31` (owner/collaborator only)
-- Commit review: `@github-discussions, rate my commit fix` (owner only)
-- Workflow dispatch: `@github-discussions, run the tests` (owner only)
+- Code analysis: `@github-actions ask: Where is the request timeout enforced?` on an issue or PR.
+- Draft PR: `@github-actions propose: Reuse the configured timeout in the import handler` with `agent-mode: propose`.
+- Related issue: `@github-actions issue: Track the remaining import edge case` with `agent-mode: propose`.
+- Commit review: run **Actions → AI Triage → Run workflow** with a full commit SHA and an optional question. Enable `commit-review-enabled` and use a repository admin account.
+- Workflow dispatch: `@github-discussions, run the tests` (repository admin only).
 
-Every trigger author is verified live via the GitHub API on every trigger; unauthorized mentions get no reply at all.
+Post an agent mention at the start of a comment. The current issue or PR supplies the context. Use `#123` to target a different issue or PR, including from a discussion. The agent reads source and PR diffs through GitHub and cites relevant paths in its answer. Requests without an explicit write command get a comment. Draft proposals put a single commit on a new branch based on the default branch.
+
+The agent verifies maintainers' permissions through the GitHub API, and `agent-allowed-users` can narrow access. Comment mode requires repository contents read access and permission to post replies. Proposals require `contents: write`, `pull-requests: write`, and the GitHub Actions setting allowing Actions to create pull requests. Set `bot-login` if replies are posted by a dedicated account instead of `github-actions[bot]`. Persistent per-author limits for write commands are optional and need an explicit `agent-state-path`.
+
+### Models and repository settings
+
+Set `gemini-model` for the default model, with optional `gemini-agent-model` and `gemini-review-model` overrides. The bundled workflow exposes these as the Actions variables `AI_TRIAGE_MODEL`, `AI_TRIAGE_AGENT_MODEL`, and `AI_TRIAGE_REVIEW_MODEL`. It enables commentary and issue code discovery by default. Set `AI_TRIAGE_AGENT_ENABLED` or `AI_TRIAGE_CODE_DISCOVERY` to `false` to disable either feature. Set `AI_TRIAGE_AGENT_MODE` to `propose` to permit proposals. `AI_TRIAGE_DISCUSSIONS_ENABLED` and `AI_TRIAGE_COMMIT_REVIEW_ENABLED` opt into those features.
+
+### Issue types and custom fields
+
+Add an `issue-metadata` input or set the bundled workflow's `AI_TRIAGE_ISSUE_METADATA` variable. Use the exact label names from your label config, existing issue type names and field IDs from GitHub, and values appropriate for each field.
+
+```json
+{
+  "bug": {"type": "Bug", "fields": {"123": "High", "456": ["Backend", "API"]}},
+  "enhancement": {"type": "Feature"}
+}
+```
+
+Field values can be text, dates in `YYYY-MM-DD` format, numbers, or arrays of select option names. Use an issue-writing token with access to the configured metadata. The bot fills missing values and preserves types and field values it finds already set. Metadata is applied during normal issue triage after the label is selected.
 
 ## Security
 
@@ -110,7 +145,7 @@ See `.github/ai-triage/*.md` for the bot's system prompts, including its prompt-
 
 ## Development
 
-The bot is a Go composite action under `.github/actions/ai-triage-bot/`.
+The bot is a Go composite action under `.github/actions/ai-triage-bot/`. Actions and CI use Go 1.27.5.
 
 ```bash
 cd .github/actions/ai-triage-bot

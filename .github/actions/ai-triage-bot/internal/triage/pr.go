@@ -34,7 +34,7 @@ func HandlePullRequest(ctx context.Context, cfg *config.Config, gh, modGH *ghcli
 	author := event.PullRequest.User.Login
 
 	// Idempotency: one comment, and the bot never touches this PR again.
-	done, err := alreadyProcessed(ctx, gh, owner, repo, number)
+	done, err := alreadyProcessed(ctx, gh, cfg.BotLogin, owner, repo, number)
 	if err != nil {
 		return fmt.Errorf("checking prior comments: %w", err)
 	}
@@ -71,28 +71,13 @@ func HandlePullRequest(ctx context.Context, cfg *config.Config, gh, modGH *ghcli
 	if err != nil {
 		return fmt.Errorf("fetching file list for PR #%d: %w", number, err)
 	}
-	var extraFiles []promptbuilder.FileSnippet
-	budget := cfg.MaxFiles
-	for _, f := range files {
-		if budget <= 0 {
-			break
+	var paths []string
+	for _, file := range files {
+		if file.Status != "removed" && !isLikelyNoise(file.Filename) {
+			paths = append(paths, file.Filename)
 		}
-		if isLikelyNoise(f.Filename) {
-			continue
-		}
-		content, err := gh.GetFileContent(ctx, owner, repo, f.Filename, pr.Head.SHA)
-		if err != nil {
-			log.Printf("PR #%d: skipping file %q: %v", number, f.Filename, err)
-			continue
-		}
-		truncated := false
-		if len(content) > cfg.MaxFileBytes {
-			content = content[:cfg.MaxFileBytes]
-			truncated = true
-		}
-		extraFiles = append(extraFiles, promptbuilder.FileSnippet{Path: f.Filename, Content: content, Truncated: truncated})
-		budget--
 	}
+	extraFiles, _ := fetchFiles(ctx, gh, owner, repo, pr.Head.SHA, paths, cfg.MaxFiles, cfg.MaxFileBytes)
 	log.Printf("PR #%d: diff %d bytes, %d files changed, %d full versions read", number, len(diff), len(files), len(extraFiles))
 
 	// Cross-referenced issues/PRs (e.g. "fixes #42") — resolved so the model

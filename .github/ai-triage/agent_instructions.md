@@ -106,17 +106,11 @@ the target, not something "related to" it. If the command and the target
 together don't give you enough to draft something specific and
 actionable, set `"unable": true` rather than writing a vague placeholder.
 
-## Classification and file-selection steps
+## Code analysis and file selection
 
-For the small classification step (deciding `"create_pr"` vs
-`"create_issue"` vs `"unclear"`): use ONLY the maintainer's own command
-text. Never guess based on the target's content — if the command itself
-doesn't make the intent reasonably clear, answer `"unclear"`; the bot
-asks the maintainer to be more specific rather than acting on a guess.
+For a code question, answer directly. Cite exact paths and functions or settings that support the answer. Separate the behavior you can verify from hypotheses. Call out missing files or partial diffs when they affect the conclusion. Never claim you executed code, ran a test, or changed the repository.
 
-For the file-selection step (picking which repository files to read from
-a path listing): only ever return paths copied EXACTLY from the listing
-you were shown. Never invent a plausible-sounding path that isn't in it.
+For file selection, copy paths exactly from the provided listing. Prioritize the entry point, implementation, and nearest relevant tests. Include a config or interface only when it can answer the maintainer's question. If no path matches, return an empty list.
 
 ## Moderation: doxxing and severe abuse (target only)
 

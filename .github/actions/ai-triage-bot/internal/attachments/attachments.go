@@ -22,6 +22,7 @@ package attachments
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -97,7 +98,7 @@ func ExtractURLs(body string) []string {
 // only hosts we ever download from. Any other host, however much it
 // "looks" like an attachment, is rejected without a request.
 func allowedHost(u *url.URL) bool {
-	if u.Scheme != "https" {
+	if u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
 		return false
 	}
 	h := strings.ToLower(u.Hostname())
@@ -161,14 +162,15 @@ func hasDangerousSignature(b []byte) bool {
 // was attached" from "something was attached but rejected".
 func Fetch(ctx context.Context, urls []string, lim Limits) (out []Attachment, skipped []SkipReason) {
 	var totalBytes int64
-	client := &http.Client{Timeout: lim.Timeout}
+	client := &http.Client{Timeout: lim.Timeout, CheckRedirect: checkRedirect}
+	attempts := 0
 
 	skip := func(u, reason string) {
 		skipped = append(skipped, SkipReason{URL: u, Reason: reason})
 	}
 
 	for i, raw := range urls {
-		if len(out) >= lim.MaxCount {
+		if attempts >= lim.MaxCount {
 			log.Printf("attachments: reached the %d-item limit, skipping the rest", lim.MaxCount)
 			for _, remaining := range urls[i:] {
 				skip(remaining, fmt.Sprintf("per-run attachment count limit (%d) already reached", lim.MaxCount))
@@ -195,9 +197,10 @@ func Fetch(ctx context.Context, urls []string, lim Limits) (out []Attachment, sk
 			continue
 		}
 
-		data, err := fetchLimited(ctx, client, raw, lim.MaxBytesEach)
+		attempts++
+		data, err := fetchLimited(ctx, client, raw, min(lim.MaxBytesEach, lim.MaxBytesTotal-totalBytes))
 		if err != nil {
-			log.Printf("attachments: failed to download %q: %v", raw, err)
+			log.Printf("attachments: download failed for host %q", u.Hostname())
 			skip(raw, "the download failed")
 			continue
 		}
@@ -240,6 +243,13 @@ func Fetch(ctx context.Context, urls []string, lim Limits) (out []Attachment, sk
 	}
 
 	return out, skipped
+}
+
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 || !allowedHost(req.URL) {
+		return errors.New("attachment redirect blocked")
+	}
+	return nil
 }
 
 func fetchLimited(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, error) {

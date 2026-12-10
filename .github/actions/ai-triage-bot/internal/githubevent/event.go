@@ -80,6 +80,11 @@ type Repository struct {
 // Event is the shared payload shape covering every event type the bot
 // listens to.
 type Event struct {
+	Inputs struct {
+		CommitSHA string `json:"commit_sha"`
+		Question  string `json:"question"`
+	} `json:"inputs"`
+	Sender      Actor               `json:"sender"`
 	Action      string              `json:"action"`
 	Issue       *IssuePayload       `json:"issue"`
 	PullRequest *PullRequestPayload `json:"pull_request"`

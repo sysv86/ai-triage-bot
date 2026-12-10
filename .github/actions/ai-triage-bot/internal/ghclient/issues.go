@@ -8,11 +8,12 @@ import (
 
 // Issue holds only the fields the bot actually needs.
 type Issue struct {
-	Number int    `json:"number"`
-	NodeID string `json:"node_id"` // needed by DeleteIssue (GraphQL uses node IDs, not numbers)
-	Title  string `json:"title"`
-	Body   string `json:"body"`
-	State  string `json:"state"`
+	Number int        `json:"number"`
+	NodeID string     `json:"node_id"` // needed by DeleteIssue (GraphQL uses node IDs, not numbers)
+	Title  string     `json:"title"`
+	Body   string     `json:"body"`
+	State  string     `json:"state"`
+	Type   *IssueType `json:"type"`
 	User   struct {
 		Login string `json:"login"`
 	} `json:"user"`
@@ -68,14 +69,23 @@ func (c *Client) CloseIssue(ctx context.Context, owner, repo string, number int,
 	return c.do(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), body, nil)
 }
 
-// ListComments returns an issue/PR's comments (used for the idempotency check).
-func (c *Client) ListComments(ctx context.Context, owner, repo string, number int) ([]Comment, error) {
-	var comments []Comment
-	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=100", owner, repo, number), nil, &comments)
-	if err != nil {
-		return nil, err
+// MatchIssueComment scans pages until a trusted reply is found or the list ends.
+func (c *Client) MatchIssueComment(ctx context.Context, owner, repo string, number int, match func(Comment) bool) (bool, error) {
+	for page := 1; ; page++ {
+		var comments []Comment
+		path := fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=100&page=%d", owner, repo, number, page)
+		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
+			return false, err
+		}
+		for _, comment := range comments {
+			if match(comment) {
+				return true, nil
+			}
+		}
+		if len(comments) < 100 {
+			return false, nil
+		}
 	}
-	return comments, nil
 }
 
 // CreateComment posts a comment on an issue/PR.

@@ -33,16 +33,15 @@ on:
   # internal/triage/issuecomment.go without calling the GitHub API or the AI.
   issue_comment:
     types: [created]
-  # commit_comment (created only) feeds the commit-review feature — see
-  # commit-review-enabled below. This trigger firing does NOT mean the bot
-  # does anything: commit-review-enabled defaults to 'false', and even when
-  # turned on the bot ignores every comment except one that @-mentions
-  # commit-review-trigger AND was posted by the repository's verified
-  # OWNER specifically. Every other commit_comment run exits in the first
-  # few lines of internal/triage/commitcomment.go without calling the
-  # GitHub API or the AI.
-  commit_comment:
-    types: [created]
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Full commit SHA to review
+        required: true
+        type: string
+      question:
+        description: Optional focus for the review
+        type: string
 
 permissions:
   issues: write
@@ -73,7 +72,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: ai-triage-${{ github.event.issue.number || github.event.pull_request.number || github.event.discussion.number || github.event.comment.commit_id }}
+  group: ai-triage-${{ github.event.issue.number || github.event.pull_request.number || github.event.discussion.number || github.event.inputs.commit_sha }}
   cancel-in-progress: false
 
 jobs:
@@ -83,14 +82,25 @@ jobs:
       # Check out ONLY the repo's base branch (the bot's own code plus
       # .github/ai-triage/*), not the PR's head — see the pull_request_target
       # note above.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
 
-      - uses: sysv86/ai-triage-bot@v1
+      - uses: ./
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           gemini-api-keys: ${{ secrets.GEMINI_API_KEYS }}
-          # Optional parameters — uncomment and adjust as needed:
-          # gemini-model: gemini-3.5-flash-lite
+          gemini-model: ${{ vars.AI_TRIAGE_MODEL }}
+          gemini-agent-model: ${{ vars.AI_TRIAGE_AGENT_MODEL }}
+          gemini-review-model: ${{ vars.AI_TRIAGE_REVIEW_MODEL }}
+          agent-enabled: ${{ vars.AI_TRIAGE_AGENT_ENABLED || 'true' }}
+          agent-mode: ${{ vars.AI_TRIAGE_AGENT_MODE || 'comment' }}
+          issue-code-discovery: ${{ vars.AI_TRIAGE_CODE_DISCOVERY || 'true' }}
+          issue-metadata: ${{ vars.AI_TRIAGE_ISSUE_METADATA }}
+          discussions-enabled: ${{ vars.AI_TRIAGE_DISCUSSIONS_ENABLED || 'false' }}
+          commit-review-enabled: ${{ vars.AI_TRIAGE_COMMIT_REVIEW_ENABLED || 'false' }}
+          # Optional parameters:
           # gemini-max-retries: '3'          # extra attempts per key on rate-limit before rotating keys
           # gemini-retry-base-delay-ms: '2000'
           # gemini-retry-max-delay-ms: '20000'
@@ -114,57 +124,16 @@ jobs:
           # moderation-token: ${{ secrets.MODERATION_TOKEN }}
           # moderation-log-issue: '1'   # post an audit trail comment on issue #1 for every moderation action
           #
-          # GitHub Discussions Q&A — a separate feature from issue/PR
-          # triage above, OFF by default. Uncomment to turn it on: an
-          # authorized owner/collaborator mentions discussion-trigger in a
-          # discussion comment (e.g. "@github-discussions, are users right
-          # about this error?"), and the bot reads the discussion, its
-          # comments, and the repo's code before answering. Requires
-          # .github/ai-triage/discussion_instructions.md to exist (see the
-          # README) and the `discussions: write` permission above.
-          # discussions-enabled: 'true'
-          # discussion-trigger: '@github-discussions'
-          # discussion-spam-window-minutes: '60'
-          # discussion-spam-threshold: '5'
-          # discussion-max-comments: '40'
-          #
-          # AI Agent — a third, separate feature, OFF by default. Uncomment
-          # to let an authorized owner/collaborator @-mention agent-trigger
-          # in a comment on an issue, a PR, or (if discussions-enabled is
-          # ALSO on) a discussion, pointing the bot at a target issue/PR:
-          #   "@github-actions make me a PR to fix this issue: #31"
-          #   "@github-actions make another issue related to this: #32"
-          #   "@github-actions read this PR: #51, and make a better version"
-          # The bot reads the target and the repo's own code, then opens a
-          # NEW pull request (never merged automatically, never touching
-          # the target) or files a new related issue. Requires
-          # .github/ai-triage/agent_instructions.md to exist (see the
-          # README) and the issue_comment trigger above.
-          # agent-enabled: 'true'
+          # Agent commands from maintainers start with @github-actions.
+          # Ask for a code analysis with "ask: ...". Set AI_TRIAGE_AGENT_MODE
+          # to propose to authorize explicit "propose: ..." draft PR commands.
           # agent-trigger: '@github-actions'
-          # agent-allowed-users: ''       # optional extra allowlist, comma-separated logins; empty = trust admin/write access alone
+          # agent-allowed-users: ''
           # agent-max-context-files: '6'
-          # agent-max-output-files: '6'   # max files ONE generated PR may touch
+          # agent-max-output-files: '6'
           # agent-max-output-bytes: '150000'
-          # agent-spam-window-minutes: '60'
-          # agent-spam-threshold: '3'
-          #
-          # Commit review — a fourth, separate feature, OFF by default.
-          # Uncomment to let the repository OWNER specifically (stricter
-          # than agent-enabled's admin-or-write bar — this checks for
-          # admin/owner permission only) comment directly on a commit and
-          # @-mention commit-review-trigger for an AI rating of that one
-          # commit's message and diff:
-          #   "@github-discussions, rate my commit fix"
-          #   "@github-discussions, review this — did I miss an edge case?"
-          # Requires .github/ai-triage/commit_review_instructions.md to
-          # exist (see the README) and the commit_comment trigger above.
-          # commit-review-enabled: 'true'
+          # discussion-trigger: '@github-discussions'
           # commit-review-trigger: '@github-discussions'
-          # commit-review-allowed-users: ''  # optional extra allowlist, comma-separated logins; empty = trust the live owner check alone
-          # commit-review-spam-window-minutes: '60'
-          # commit-review-spam-threshold: '5'
-          #
           # Workflow dispatch — a fifth, separate feature, OFF by default,
           # AND it will not actually turn on without at least one target
           # configured below (a hard config error otherwise — this feature

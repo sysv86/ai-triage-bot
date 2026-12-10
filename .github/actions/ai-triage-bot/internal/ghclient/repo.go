@@ -62,6 +62,7 @@ func (c *Client) CreateRef(ctx context.Context, owner, repo, branch, sha string)
 // TreeEntry is one entry from the Git Trees API.
 type TreeEntry struct {
 	Path string `json:"path"`
+	Mode string `json:"mode"`
 	Type string `json:"type"` // "blob" (file), "tree" (directory), "commit" (submodule)
 	Size int    `json:"size"` // only present for "blob" entries
 }

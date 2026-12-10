@@ -102,6 +102,7 @@ func (c *Client) CreatePullRequest(ctx context.Context, owner, repo, title, body
 		"head":                  head,
 		"base":                  base,
 		"maintainer_can_modify": true,
+		"draft":                 true,
 	}
 	var pr createdPullRequest
 	if err := c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/pulls", owner, repo), reqBody, &pr); err != nil {

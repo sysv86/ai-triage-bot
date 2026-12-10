@@ -17,6 +17,7 @@ package triage
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,7 +48,22 @@ func commitReviewMarker(triggerCommentID string) string {
 // commitReviewMandatoryNote is appended, in code, to every reply this
 // feature posts — same disclosure rationale as mandatoryNote/
 // discussionMandatoryNote/agentMandatoryNote.
-const commitReviewMandatoryNote = "> **Note:** this is an automated AI review (Gemini) requested by this repository's owner. It isn't 100% accurate and can be wrong. Mention the trigger phrase again on this commit any time for a fresh, independent review."
+const commitReviewMandatoryNote = "> **Note:** this is an automated AI review (Gemini) requested by this repository's owner. It isn't 100% accurate and can be wrong. Request another review from the Actions tab for a fresh analysis."
+
+// HandleCommitReviewDispatch reviews a commit requested from the Actions tab.
+func HandleCommitReviewDispatch(ctx context.Context, cfg *config.Config, gh *ghclient.Client, aiClient *ai.Client, event *githubevent.Event, runID string) error {
+	if !cfg.CommitReviewEnabled {
+		return errors.New("commit review is disabled; enable commit-review-enabled")
+	}
+	sha := strings.TrimSpace(event.Inputs.CommitSHA)
+	if _, err := hex.DecodeString(sha); err != nil || len(sha) != 40 {
+		return errors.New("enter the full 40-character commit SHA")
+	}
+	if event.Sender.Login == "" || runID == "" {
+		return errors.New("manual review must include a GitHub sender and run ID")
+	}
+	return runCommitReview(ctx, cfg, gh, aiClient, sha, event.Sender.Login, event.Inputs.Question, "run-"+runID)
+}
 
 // HandleCommitComment is the entry point for "commit_comment" events.
 // modGH is accepted for signature symmetry with the other handlers but
@@ -75,9 +91,7 @@ func HandleCommitComment(ctx context.Context, cfg *config.Config, gh, modGH *ghc
 		return errors.New("commit_comment event's comment is missing an id — cannot build an idempotency marker without it")
 	}
 
-	owner, repo := cfg.RepoOwner, cfg.RepoName
 	commentBody := event.Comment.Body
-	triggerCommentID := strconv.FormatInt(event.Comment.ID, 10)
 
 	// 1. Self-comment guard: never react to the bot's own past replies.
 	if strings.Contains(commentBody, commitReviewMarkerPrefix) {
@@ -90,7 +104,11 @@ func HandleCommitComment(ctx context.Context, cfg *config.Config, gh, modGH *ghc
 	if !triggered {
 		return nil
 	}
-	triggerAuthor := event.Comment.User.Login
+	return runCommitReview(ctx, cfg, gh, aiClient, sha, event.Comment.User.Login, instruction, strconv.FormatInt(event.Comment.ID, 10))
+}
+
+func runCommitReview(ctx context.Context, cfg *config.Config, gh *ghclient.Client, aiClient *ai.Client, sha, triggerAuthor, instruction, triggerCommentID string) error {
+	owner, repo := cfg.RepoOwner, cfg.RepoName
 
 	// 3. Authorization — live, via the Collaborator Permission API,
 	// requiring OWNER-level (admin) permission specifically, not merely
@@ -110,7 +128,7 @@ func HandleCommitComment(ctx context.Context, cfg *config.Config, gh, modGH *ghc
 	// 4. Idempotency — per TRIGGERING COMMENT, not per commit: the same
 	// commit can legitimately receive several independent reviews over its
 	// life.
-	already, err := commitCommentsContainMarker(ctx, gh, owner, repo, sha, commitReviewMarker(triggerCommentID))
+	already, err := commitCommentsContainMarker(ctx, gh, cfg.BotLogin, owner, repo, sha, commitReviewMarker(triggerCommentID))
 	if err != nil {
 		return fmt.Errorf("checking prior commit comments: %w", err)
 	}
@@ -246,13 +264,13 @@ func commitReviewAuthorAllowed(ctx context.Context, cfg *config.Config, gh *ghcl
 // already contains target — the commit-comment analog of
 // commentsContainMarker/discussionHasMarker, used for this feature's
 // per-trigger idempotency check.
-func commitCommentsContainMarker(ctx context.Context, gh *ghclient.Client, owner, repo, sha, target string) (bool, error) {
+func commitCommentsContainMarker(ctx context.Context, gh *ghclient.Client, botLogin, owner, repo, sha, target string) (bool, error) {
 	comments, err := gh.ListCommitComments(ctx, owner, repo, sha)
 	if err != nil {
 		return false, err
 	}
 	for _, c := range comments {
-		if strings.Contains(c.Body, target) {
+		if hasBotMarker(c.User.Login, botLogin, c.Body, target) {
 			return true, nil
 		}
 	}
@@ -327,7 +345,7 @@ func parseCommitReviewVerdict(raw string) (*model.CommitReviewVerdict, error) {
 
 	var v model.CommitReviewVerdict
 	if err := json.Unmarshal([]byte(cleaned), &v); err != nil {
-		return nil, fmt.Errorf("failed to parse the model's JSON verdict: %w (raw response: %s)", err, truncateForLog(raw))
+		return nil, fmt.Errorf("failed to parse the model's JSON verdict: %w", err)
 	}
 	if strings.TrimSpace(v.Summary) == "" {
 		return nil, errors.New("model returned an empty summary")
