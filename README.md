@@ -76,7 +76,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - uses: sysv86/ai-triage-bot@v1
+      - uses: sysv86/ai-triage-bot@main # Pin a reviewed commit SHA for production
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           gemini-api-keys: ${{ secrets.GEMINI_API_KEYS }}
@@ -114,7 +114,7 @@ Triggers are plain-text conventions (not real GitHub @-mentions):
 - Draft PR: `@github-actions propose: Reuse the configured timeout in the import handler` with `agent-mode: propose`.
 - Related issue: `@github-actions issue: Track the remaining import edge case` with `agent-mode: propose`.
 - Commit review: run **Actions → AI Triage → Run workflow** with a full commit SHA and an optional question. Enable `commit-review-enabled` and use a repository admin account.
-- Workflow dispatch: `@github-discussions, run the tests` (repository admin only).
+- Workflow dispatch: start a comment with `@github-discussions, run the tests` (repository admin only). A target configured with `ref: head` requires a PR branch in this repository.
 
 Post an agent mention at the start of a comment. The current issue or PR supplies the context. Use `#123` to target a different issue or PR, including from a discussion. The agent reads source and PR diffs through GitHub and cites relevant paths in its answer. Requests without an explicit write command get a comment. Draft proposals put a single commit on a new branch based on the default branch.
 

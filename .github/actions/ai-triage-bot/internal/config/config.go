@@ -378,13 +378,7 @@ type WorkflowDispatchTarget struct {
 
 	// Ref selects which branch's copy of Workflow actually runs:
 	//   - "" or "default" (the default): the repository's default branch.
-	//   - "head": the triggering PR's head branch. Falls back to the
-	//     default branch (logged, not an error) when the trigger comment
-	//     isn't on a PR, or when the PR's head lives in a fork — GitHub's
-	//     dispatches endpoint can only target a ref that exists in THIS
-	//     repository, so a fork's branch name is never actually reachable
-	//     through it; that's a platform guarantee, not something this bot
-	//     enforces itself.
+	//   - "head": the triggering PR's head branch in this repository.
 	//   - any other value: used literally as a fixed branch/tag name.
 	Ref string `json:"ref"`
 
@@ -410,14 +404,7 @@ func Load() (*Config, error) {
 		return nil, errors.New("GITHUB_TOKEN is not set")
 	}
 
-	keysRaw := os.Getenv("GEMINI_API_KEYS")
-	if strings.TrimSpace(keysRaw) == "" {
-		return nil, errors.New("GEMINI_API_KEYS is not set (need at least 1 key, up to 100 separated by commas/newlines)")
-	}
-	c.GeminiAPIKeys = splitKeys(keysRaw)
-	if len(c.GeminiAPIKeys) == 0 {
-		return nil, errors.New("GEMINI_API_KEYS did not contain any valid keys")
-	}
+	c.GeminiAPIKeys = splitKeys(os.Getenv("GEMINI_API_KEYS"))
 	if len(c.GeminiAPIKeys) > 100 {
 		c.GeminiAPIKeys = c.GeminiAPIKeys[:100]
 	}
@@ -810,6 +797,13 @@ func Load() (*Config, error) {
 	c.EventPath = os.Getenv("GITHUB_EVENT_PATH")
 	if c.EventName == "" || c.EventPath == "" {
 		return nil, errors.New("GITHUB_EVENT_NAME/GITHUB_EVENT_PATH are not set — the bot is only meant to run inside GitHub Actions")
+	}
+
+	switch c.EventName {
+	case "issues", "pull_request", "pull_request_target":
+		if len(c.GeminiAPIKeys) == 0 {
+			return nil, errors.New("GEMINI_API_KEYS is required for issue and pull request triage")
+		}
 	}
 
 	// Optional override for non-standard runners.

@@ -16,8 +16,8 @@ inputs:
     required: false
     default: 'github-actions[bot]'
   gemini-api-keys:
-    description: 'One or more Gemini API keys (comma/newline separated, up to 100)'
-    required: true
+    description: 'Gemini keys for features that call the model (comma/newline separated, up to 100)'
+    required: false
   gemini-model:
     description: 'Gemini model ID'
     required: false
@@ -344,10 +344,8 @@ inputs:
       "{{pr_number}}"}}. "name" and "workflow" are required; "workflow" is
       the file name (or numeric ID) of an EXISTING workflow under
       .github/workflows/. "ref" is "default" (the repo's default branch,
-      the default if omitted), "head" (the triggering PR's own branch —
-      falls back to the default branch, with a note in the reply, for a
-      plain issue or a fork PR, since workflow_dispatch can only target a
-      ref inside this repository), or a literal branch/tag name. "inputs"
+      the default if omitted), "head" (requires a PR whose head branch
+      belongs to this repository), or a literal branch/tag name. "inputs"
       are passed straight to that workflow's own `workflow_dispatch:
       inputs:` schema; values may contain the literal placeholders
       "{{pr_number}}", "{{ref}}", "{{triggered_by}}", substituted before

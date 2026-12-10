@@ -20,11 +20,11 @@ import (
 
 // Offense is one author's moderation history.
 type Offense struct {
-	Count      int       `json:"count"`
-	LastKind   string    `json:"last_kind"`
-	LastReason string    `json:"last_reason"`
-	LastNumber int       `json:"last_number"`
-	LastAt     time.Time `json:"last_at"`
+	Count      int            `json:"count"`
+	LastKind   string         `json:"last_kind"`
+	Recorded   map[string]int `json:"recorded,omitempty"`
+	LastNumber int            `json:"last_number"`
+	LastAt     time.Time      `json:"last_at"`
 }
 
 // state is the root of the persisted JSON file.
@@ -49,8 +49,9 @@ const maxAttempts = 3
 // under-escalating (skipping a deserved block) is safer than
 // over-escalating (blocking on a count we couldn't confirm). Either way
 // the abusive content itself is still removed by the caller.
-func Record(ctx context.Context, gh *ghclient.Client, owner, repo, path, author, kind, reason string, number int) (int, error) {
+func Record(ctx context.Context, gh *ghclient.Client, owner, repo, path, author, kind, surface string, number int) (int, error) {
 	var lastErr error
+	key := fmt.Sprintf("%s:%d", surface, number)
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		st, sha, err := load(ctx, gh, owner, repo, path)
 		if err != nil {
@@ -58,13 +59,19 @@ func Record(ctx context.Context, gh *ghclient.Client, owner, repo, path, author,
 		}
 
 		off, ok := st.Offenses[author]
-		if !ok {
+		if !ok || off == nil {
 			off = &Offense{}
 			st.Offenses[author] = off
 		}
+		if count, recorded := off.Recorded[key]; recorded {
+			return count, nil
+		}
+		if off.Recorded == nil {
+			off.Recorded = make(map[string]int)
+		}
 		off.Count++
+		off.Recorded[key] = off.Count
 		off.LastKind = kind
-		off.LastReason = reason
 		off.LastNumber = number
 		off.LastAt = time.Now().UTC()
 		newCount := off.Count

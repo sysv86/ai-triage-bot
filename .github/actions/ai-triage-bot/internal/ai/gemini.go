@@ -127,7 +127,7 @@ func (c *Client) GenerateCode(ctx context.Context, systemPrompt, userPrompt stri
 // maxOutputTokens is threaded down to tryOnce/tryKeyWithRetries.
 func (c *Client) generate(ctx context.Context, systemPrompt, userPrompt string, images []ImagePart, maxOutputTokens int32) (string, error) {
 	if len(c.keys) == 0 {
-		return "", errors.New("gemini key pool is empty")
+		return "", errors.New("GEMINI_API_KEYS is required for this operation")
 	}
 
 	var lastErr error

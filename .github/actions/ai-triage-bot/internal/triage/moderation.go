@@ -61,20 +61,17 @@ func handleModerationViolation(
 	gh, modGH *ghclient.Client,
 	owner, repo string,
 	number int,
-	author, title, nodeID string,
+	author, nodeID string,
 	isPR bool,
 	flag *model.ModerationFlag,
 ) error {
-	kind := flag.Kind
-	if kind == "" {
-		kind = "policy violation"
-	}
-	log.Printf("%s #%d: MODERATION violation flagged (kind=%s) — author=@%s reason=%q", itemWord(isPR), number, kind, author, flag.Reason)
+	kind := moderationKind(flag.Kind)
+	log.Printf("%s #%d: MODERATION violation flagged (kind=%s) — author=@%s", itemWord(isPR), number, kind, author)
 
 	// 1. First offense or repeat? A persistence failure degrades to
 	// "treat as first offense" (remove, don't block) — see the doc
 	// comment on moderation.Record for why that's the safer failure mode.
-	count, err := moderation.Record(ctx, gh, owner, repo, cfg.ModerationStatePath, author, kind, flag.Reason, number)
+	count, err := moderation.Record(ctx, gh, owner, repo, cfg.ModerationStatePath, author, kind, itemWord(isPR), number)
 	if err != nil {
 		log.Printf("%s #%d: moderation offense count could not be persisted, treating this as a first offense: %v", itemWord(isPR), number, err)
 		count = 1
@@ -126,7 +123,7 @@ func handleModerationViolation(
 	// 4. Audit trail. Best-effort logging plus, optionally, a comment on a
 	// dedicated "moderation log" issue the repo owner configured.
 	if cfg.ModerationLogIssue > 0 {
-		note := formatModerationLogEntry(number, title, author, kind, flag.Reason, count, deleted, blocked, isPR)
+		note := formatModerationLogEntry(itemWord(isPR), number, author, kind, count, deleted, blocked)
 		if err := gh.CreateComment(ctx, owner, repo, cfg.ModerationLogIssue, note); err != nil {
 			log.Printf("moderation log: failed to post the audit comment on #%d: %v", cfg.ModerationLogIssue, err)
 		}
@@ -168,9 +165,18 @@ func quarantine(ctx context.Context, gh *ghclient.Client, owner, repo string, nu
 		log.Printf("%s #%d: warning, failed to apply the moderation-removed label: %v", itemWord(isPR), number, err)
 	}
 	if err := gh.LockIssue(ctx, owner, repo, number, ""); err != nil {
-		log.Printf("%s #%d: warning, failed to lock the conversation: %v", itemWord(isPR), number, err)
+		return fmt.Errorf("locking the conversation: %w", err)
 	}
 	return nil
+}
+
+func moderationKind(kind string) string {
+	switch kind {
+	case "doxxing", "abuse", "both":
+		return kind
+	default:
+		return "policy violation"
+	}
 }
 
 func itemWord(isPR bool) string {
@@ -180,11 +186,7 @@ func itemWord(isPR bool) string {
 	return "issue"
 }
 
-func formatModerationLogEntry(number int, title, author, kind, reason string, offenseCount int, deleted, blocked, isPR bool) string {
-	item := "Issue"
-	if isPR {
-		item = "PR"
-	}
+func formatModerationLogEntry(item string, number int, author, kind string, offenseCount int, deleted, blocked bool) string {
 	action := "content redacted, closed, and locked"
 	if deleted {
 		action = "permanently deleted"
@@ -197,8 +199,8 @@ func formatModerationLogEntry(number int, title, author, kind, reason string, of
 		blockNote = fmt.Sprintf(" This is offense #%d for @%s — a block was warranted but could not be confirmed automatically; check manually.", offenseCount, author)
 	}
 	return fmt.Sprintf(
-		"🚨 **Moderation action** — %s #%d (%q) by @%s\n\nKind: %s\nReason: %s\nAction: %s.%s",
-		item, number, orNAModeration(title), author, kind, orNAModeration(reason), action, blockNote,
+		"🚨 **Moderation action** — %s #%d by @%s\n\nKind: %s\nAction: %s.%s",
+		item, number, author, kind, action, blockNote,
 	)
 }
 

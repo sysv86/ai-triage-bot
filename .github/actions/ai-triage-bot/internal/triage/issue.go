@@ -169,7 +169,7 @@ func HandleIssue(ctx context.Context, cfg *config.Config, gh, modGH *ghclient.Cl
 	// doxxing or severe targeted abuse in the content gets it removed
 	// (and the author blocked on a repeat offense) instead of labeled.
 	if verdict.Moderation != nil && verdict.Moderation.Violation {
-		return handleModerationViolation(ctx, cfg, gh, modGH, owner, repo, number, author, issue.Title, issue.NodeID, false, verdict.Moderation)
+		return handleModerationViolation(ctx, cfg, gh, modGH, owner, repo, number, author, issue.NodeID, false, verdict.Moderation)
 	}
 
 	// 9c. Duplicate — closes the issue instead of running the normal
@@ -247,22 +247,29 @@ func closeAsSpam(ctx context.Context, gh *ghclient.Client, botLogin, owner, repo
 		"trash",
 	)
 
+	var failures []error
 	for _, n := range numbers {
 		done, err := alreadyProcessed(ctx, gh, botLogin, owner, repo, n)
-		if err == nil && done {
-			continue // already handled this issue on a previous run
+		if err != nil {
+			failures = append(failures, fmt.Errorf("checking spam issue #%d: %w", n, err))
+			continue
+		}
+		if done {
+			continue
 		}
 		if err := gh.AddLabels(ctx, owner, repo, n, []string{"spam"}); err != nil {
-			log.Printf("warning: failed to add the spam label to issue #%d: %v", n, err)
-		}
-		if err := gh.CreateComment(ctx, owner, repo, n, comment); err != nil {
-			log.Printf("warning: failed to comment on issue #%d: %v", n, err)
+			failures = append(failures, fmt.Errorf("labeling spam issue #%d: %w", n, err))
+			continue
 		}
 		if err := gh.CloseIssue(ctx, owner, repo, n, "not_planned"); err != nil {
-			log.Printf("warning: failed to close issue #%d: %v", n, err)
+			failures = append(failures, fmt.Errorf("closing spam issue #%d: %w", n, err))
+			continue
+		}
+		if err := gh.CreateComment(ctx, owner, repo, n, comment); err != nil {
+			failures = append(failures, fmt.Errorf("commenting on spam issue #%d: %w", n, err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 // closeAsTroll labels an issue "trash" without ever calling the AI, because
@@ -277,7 +284,7 @@ func closeAsTroll(ctx context.Context, gh *ghclient.Client, owner, repo string, 
 
 	comment := formatComment(
 		fmt.Sprintf(
-			"This issue references %d file paths, well above the %d-path limit for a single triage run. That pattern looks like an attempt to make the bot hammer the GitHub API rather than a genuine bug report, so it's closed as trash without AI analysis.\n\nIf this is a mistake: open a new issue pointing to a small, specific set of files.",
+			"This issue references %d file paths, well above the %d-path limit for a single triage run. That pattern looks like an attempt to make the bot hammer the GitHub API rather than a genuine bug report, so it's labeled as trash for manual review without AI analysis.\n\nIf this is a mistake: open a new issue pointing to a small, specific set of files.",
 			pathCount, limit,
 		),
 		"trash",
@@ -306,12 +313,12 @@ func closeIssueAsDuplicate(ctx context.Context, gh *ghclient.Client, p *prompts,
 		return fmt.Errorf("applying duplicate label to issue #%d: %w", number, err)
 	}
 
+	if err := gh.CloseIssue(ctx, owner, repo, number, "not_planned"); err != nil {
+		return fmt.Errorf("closing issue #%d as duplicate: %w", number, err)
+	}
 	comment := formatComment(duplicateComment(ofNumber, reason), "duplicate")
 	if err := gh.CreateComment(ctx, owner, repo, number, comment); err != nil {
 		return fmt.Errorf("posting duplicate comment on issue #%d: %w", number, err)
-	}
-	if err := gh.CloseIssue(ctx, owner, repo, number, "not_planned"); err != nil {
-		return fmt.Errorf("closing issue #%d as duplicate: %w", number, err)
 	}
 
 	log.Printf("issue #%d closed as duplicate of #%d", number, ofNumber)

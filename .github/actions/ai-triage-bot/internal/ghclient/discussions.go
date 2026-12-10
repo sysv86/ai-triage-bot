@@ -62,7 +62,7 @@ query($owner: String!, $repo: String!, $number: Int!, $maxComments: Int!, $maxRe
       locked
       author { login }
       category { name }
-      comments(first: $maxComments) {
+      comments(last: $maxComments) {
         totalCount
         nodes {
           id
@@ -70,7 +70,7 @@ query($owner: String!, $repo: String!, $number: Int!, $maxComments: Int!, $maxRe
           body
           isAnswer
           author { login }
-          replies(first: $maxReplies) {
+          replies(last: $maxReplies) {
             nodes {
               id
               databaseId
@@ -108,6 +108,32 @@ func (c *Client) GetDiscussion(ctx context.Context, owner, repo string, number, 
 		return nil, fmt.Errorf("discussion #%d not found in %s/%s", number, owner, repo)
 	}
 	return resp.Repository.Discussion, nil
+}
+
+// GetDiscussionCommentAnchor resolves comments outside the loaded prompt window.
+func (c *Client) GetDiscussionCommentAnchor(ctx context.Context, discussionID, commentID string) (string, error) {
+	const query = `query($id: ID!) {
+		node(id: $id) {
+			... on DiscussionComment { id discussion { id } replyTo { id } }
+		}
+	}`
+	var response struct {
+		Node struct {
+			ID         string
+			Discussion struct{ ID string }
+			ReplyTo    *struct{ ID string }
+		}
+	}
+	if err := c.doGraphQL(ctx, query, map[string]any{"id": commentID}, &response); err != nil {
+		return "", err
+	}
+	if response.Node.ID == "" || response.Node.Discussion.ID != discussionID {
+		return "", fmt.Errorf("trigger comment %q was not found in discussion %q", commentID, discussionID)
+	}
+	if response.Node.ReplyTo != nil && response.Node.ReplyTo.ID != "" {
+		return response.Node.ReplyTo.ID, nil
+	}
+	return response.Node.ID, nil
 }
 
 const addDiscussionCommentMutation = `

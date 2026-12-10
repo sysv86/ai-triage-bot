@@ -128,6 +128,8 @@ func findLabelDef(lc *model.LabelsConfig, name string) model.LabelDef {
 		return model.LabelDef{Name: "trash", Color: "b60205", Description: "Junk: spam, bots, off-topic, or no real content"}
 	case "spam":
 		return model.LabelDef{Name: "spam", Color: "5319e7", Description: "Flooding: too many issues from the same author"}
+	case "duplicate":
+		return model.LabelDef{Name: "duplicate", Color: "cfd3d7", Description: "An issue or pull request that tracks the same work"}
 	default:
 		return model.LabelDef{Name: "needs-triage", Color: "cccccc", Description: "Needs manual review"}
 	}

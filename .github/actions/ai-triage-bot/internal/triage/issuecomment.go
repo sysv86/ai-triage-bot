@@ -72,7 +72,7 @@ func HandleIssueComment(ctx context.Context, cfg *config.Config, gh, modGH *ghcl
 		}
 	}
 	if cfg.WorkflowDispatchEnabled {
-		if commandText, triggered := parseDiscussionTrigger(commentBody, cfg.WorkflowDispatchTrigger); triggered {
+		if commandText, triggered := matchesAgentTrigger(commentBody, cfg.WorkflowDispatchTrigger); triggered {
 			return handleWorkflowDispatchCommentTrigger(ctx, cfg, gh, owner, repo, number, event.Issue, triggerAuthor, commandText, triggerCommentID)
 		}
 	}

@@ -25,13 +25,14 @@ func (f testTransport) RoundTrip(req *http.Request) (*http.Response, error) { re
 
 func TestAgentWebhook(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode, command, permission string
-		wantComment, wantBranch         bool
+		name, mode, command, permission    string
+		wantComment, wantBranch, wantIssue bool
 	}{
-		{"read code", "comment", "@github-actions ask: Explain config loading", "write", true, false},
-		{"deny mutation in comment mode", "comment", "@github-actions propose: Fix config loading", "write", true, false},
-		{"deny untrusted author", "propose", "@github-actions propose: Fix config loading", "read", false, false},
-		{"draft PR", "propose", "@github-actions propose: Fix config loading", "write", true, true},
+		{"read code", "comment", "@github-actions ask: Explain config loading", "write", true, false, false},
+		{"deny mutation in comment mode", "comment", "@github-actions propose: Fix config loading", "write", true, false, false},
+		{"deny untrusted author", "propose", "@github-actions propose: Fix config loading", "read", false, false, false},
+		{"draft PR", "propose", "@github-actions propose: Fix config loading", "write", true, true, false},
+		{"related issue", "propose", "@github-actions issue: Track timeout documentation", "write", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workspace := t.TempDir()
@@ -53,7 +54,7 @@ func TestAgentWebhook(t *testing.T) {
 			}
 			const source = "package example\n\nconst timeout = 10\n"
 			const prefix = "/repos/owner/repo"
-			var modelCalls, comments, branches, commits, prs int
+			var modelCalls, comments, branches, commits, prs, issues int
 			var createdBranch string
 			original := http.DefaultTransport
 			t.Cleanup(func() { http.DefaultTransport = original })
@@ -80,6 +81,8 @@ func TestAgentWebhook(t *testing.T) {
 							t.Fatalf("unexpected generation request: %s", request)
 						}
 						answer = `{"title":"Fix timeout","summary":"Use the configured timeout.","files":[{"path":"src/config.go","action":"update","content":"package example\n\nconst timeout = 20\n"}]}`
+					case strings.Contains(request, "Draft a new, related GitHub Issue"):
+						answer = `{"title":"Document the configured timeout","body":"Explain how the timeout is used by the importer."}`
 					default:
 						if tc.wantBranch || !strings.Contains(request, "const timeout = 10") {
 							t.Fatalf("answer did not use source context: %s", request)
@@ -136,6 +139,12 @@ func TestAgentWebhook(t *testing.T) {
 							t.Fatalf("unexpected PR: %s", got)
 						}
 						output = `{"number":8,"html_url":"https://github.com/owner/repo/pull/8"}`
+					case "POST /issues":
+						issues++
+						if !strings.Contains(readBody(), "Related to #7") {
+							t.Fatal("new issue lacks the link to its source")
+						}
+						output = `{"number":9,"html_url":"https://github.com/owner/repo/issues/9"}`
 					case "POST /issues/7/comments":
 						comments++
 						var reply struct{ Body string }
@@ -154,6 +163,9 @@ func TestAgentWebhook(t *testing.T) {
 			}
 			if tc.wantComment != (comments == 1) || tc.wantBranch != (branches == 1 && commits == 1 && prs == 1) {
 				t.Fatalf("comments=%d branches=%d commits=%d PRs=%d", comments, branches, commits, prs)
+			}
+			if tc.wantIssue != (issues == 1) {
+				t.Fatalf("unexpected number of related issues: %d", issues)
 			}
 			if !tc.wantBranch && branches+commits+prs != 0 {
 				t.Fatal("unexpected write to repository")

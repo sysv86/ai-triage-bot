@@ -152,7 +152,7 @@ func HandlePullRequest(ctx context.Context, cfg *config.Config, gh, modGH *ghcli
 	// internal/triage/moderation.go. Note PRs can never truly be deleted
 	// (no such GitHub API exists) — this redacts/closes/locks instead.
 	if verdict.Moderation != nil && verdict.Moderation.Violation {
-		return handleModerationViolation(ctx, cfg, gh, modGH, owner, repo, number, author, pr.Title, "", true, verdict.Moderation)
+		return handleModerationViolation(ctx, cfg, gh, modGH, owner, repo, number, author, "", true, verdict.Moderation)
 	}
 
 	// Duplicate — closes the PR instead of running the normal label/comment
@@ -198,12 +198,12 @@ func closePRAsDuplicate(ctx context.Context, gh *ghclient.Client, p *prompts, ow
 		return fmt.Errorf("applying duplicate label to PR #%d: %w", number, err)
 	}
 
+	if err := gh.ClosePullRequest(ctx, owner, repo, number); err != nil {
+		return fmt.Errorf("closing PR #%d as duplicate: %w", number, err)
+	}
 	comment := formatComment(duplicateComment(ofNumber, reason), "duplicate")
 	if err := gh.CreateComment(ctx, owner, repo, number, comment); err != nil {
 		return fmt.Errorf("posting duplicate comment on PR #%d: %w", number, err)
-	}
-	if err := gh.ClosePullRequest(ctx, owner, repo, number); err != nil {
-		return fmt.Errorf("closing PR #%d as duplicate: %w", number, err)
 	}
 
 	log.Printf("PR #%d closed as duplicate of #%d", number, ofNumber)

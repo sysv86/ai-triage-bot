@@ -20,11 +20,8 @@
 //     other comments — all untrusted, third-party-authored content) is
 //     never even read for this decision, so there's no prompt-injection
 //     path to influence which workflow ends up running.
-//   - The dispatch ref is either the repo's default branch or (for a PR)
-//     that PR's own head branch — and GitHub's dispatches endpoint can only
-//     target a ref that exists in THIS repository, so a fork PR's branch is
-//     never reachable through it regardless of what this bot does; see
-//     resolveWorkflowDispatchRef.
+//   - The configured ref selects the default branch, a PR head branch in
+//     this repository, or an explicit branch or tag.
 package triage
 
 import (
@@ -114,7 +111,7 @@ func handleWorkflowDispatchCommentTrigger(ctx context.Context, cfg *config.Confi
 	}
 
 	// 7. Resolve which branch to actually dispatch against.
-	ref, fallbackNote, err := resolveWorkflowDispatchRef(ctx, gh, owner, repo, issue, *target)
+	ref, err := resolveWorkflowDispatchRef(ctx, gh, owner, repo, issue, *target)
 	if err != nil {
 		reply := formatWorkflowDispatchReply(
 			fmt.Sprintf("Couldn't resolve which branch to dispatch target %q against: %v", target.Name, err),
@@ -140,9 +137,6 @@ func handleWorkflowDispatchCommentTrigger(ctx context.Context, cfg *config.Confi
 	// one specific run — see ghclient.Client.DispatchWorkflow's doc
 	// comment.
 	body := fmt.Sprintf("Triggered workflow `%s` (target: **%s**) on ref `%s`.", target.Workflow, target.Name, ref)
-	if fallbackNote != "" {
-		body += "\n\n" + fallbackNote
-	}
 	body += fmt.Sprintf("\n\nTrack it here: https://github.com/%s/%s/actions/workflows/%s", owner, repo, target.Workflow)
 	reply := formatWorkflowDispatchReply(body, triggerCommentID)
 	if err := gh.CreateComment(ctx, owner, repo, number, reply); err != nil {
@@ -193,6 +187,13 @@ func selectWorkflowDispatchTarget(targets []config.WorkflowDispatchTarget, comma
 		return &targets[0], names
 	}
 
+	commandText = strings.TrimSpace(commandText)
+	for i := range targets {
+		if strings.EqualFold(commandText, targets[i].Name) {
+			return &targets[i], names
+		}
+	}
+
 	lower := strings.ToLower(commandText)
 	bestIdx := -1
 	bestScore := 0
@@ -223,55 +224,30 @@ func selectWorkflowDispatchTarget(targets []config.WorkflowDispatchTarget, comma
 	return &targets[bestIdx], names
 }
 
-// resolveWorkflowDispatchRef turns a WorkflowDispatchTarget's Ref setting
-// into an actual branch name to dispatch against (see
-// WorkflowDispatchTarget's doc comment in internal/config for the full
-// semantics of each Ref value). fallbackNote is non-empty only when the
-// requested "head" ref could not actually be used and the default branch
-// was substituted instead — callers must surface it to the trigger author
-// rather than silently dispatching against different code than was asked
-// for.
-func resolveWorkflowDispatchRef(ctx context.Context, gh *ghclient.Client, owner, repo string, issue *githubevent.IssuePayload, target config.WorkflowDispatchTarget) (ref, fallbackNote string, err error) {
-	mode := strings.ToLower(strings.TrimSpace(target.Ref))
-	if mode != "head" {
-		if mode == "" {
-			mode = "default"
-		}
-		if mode == "default" {
-			repoMeta, err := gh.GetRepository(ctx, owner, repo)
-			if err != nil {
-				return "", "", fmt.Errorf("fetching repository metadata for its default branch: %w", err)
-			}
-			return repoMeta.DefaultBranch, "", nil
-		}
-		// Any other value: an explicit, literal branch/tag name the owner chose.
-		return target.Ref, "", nil
-	}
-
-	// mode == "head"
-	if issue.PullRequest == nil {
-		repoMeta, err := gh.GetRepository(ctx, owner, repo)
+// resolveWorkflowDispatchRef selects the configured branch or tag.
+func resolveWorkflowDispatchRef(ctx context.Context, gh *ghclient.Client, owner, repo string, issue *githubevent.IssuePayload, target config.WorkflowDispatchTarget) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(target.Ref)) {
+	case "", "default":
+		repository, err := gh.GetRepository(ctx, owner, repo)
 		if err != nil {
-			return "", "", fmt.Errorf("fetching repository metadata for its default branch: %w", err)
+			return "", fmt.Errorf("fetching repository metadata for its default branch: %w", err)
 		}
-		return repoMeta.DefaultBranch, fmt.Sprintf("Target %q is configured with `ref: \"head\"`, but this comment is on an issue, not a PR, so there's no PR branch to target — dispatched against the default branch (`%s`) instead.", target.Name, repoMeta.DefaultBranch), nil
-	}
-	pr, err := gh.GetPullRequest(ctx, owner, repo, issue.Number)
-	if err != nil {
-		return "", "", fmt.Errorf("fetching PR #%d for its head branch: %w", issue.Number, err)
-	}
-	baseRepo := owner + "/" + repo
-	if pr.Head.Repo.FullName != "" && !strings.EqualFold(pr.Head.Repo.FullName, baseRepo) {
-		repoMeta, err := gh.GetRepository(ctx, owner, repo)
+		return repository.DefaultBranch, nil
+	case "head":
+		if issue.PullRequest == nil {
+			return "", fmt.Errorf("target %q requires a pull request or an explicitly configured branch", target.Name)
+		}
+		pr, err := gh.GetPullRequest(ctx, owner, repo, issue.Number)
 		if err != nil {
-			return "", "", fmt.Errorf("fetching repository metadata for its default branch: %w", err)
+			return "", fmt.Errorf("fetching PR #%d for its head branch: %w", issue.Number, err)
 		}
-		return repoMeta.DefaultBranch, fmt.Sprintf("PR #%d's branch lives in a fork (`%s`), and GitHub's workflow-dispatch API can only target a branch that exists in this repository — dispatched against the default branch (`%s`) instead, NOT the PR's actual changes. Ask a maintainer to run this some other way (e.g. checking out the PR locally), or have the branch pushed into this repository directly.", issue.Number, pr.Head.Repo.FullName, repoMeta.DefaultBranch), nil
+		if pr.Head.Ref == "" || !strings.EqualFold(pr.Head.Repo.FullName, owner+"/"+repo) {
+			return "", fmt.Errorf("PR #%d must have a head branch in this repository", issue.Number)
+		}
+		return pr.Head.Ref, nil
+	default:
+		return target.Ref, nil
 	}
-	if pr.Head.Ref == "" {
-		return "", "", fmt.Errorf("PR #%d has no head branch (may have been deleted)", issue.Number)
-	}
-	return pr.Head.Ref, "", nil
 }
 
 // resolveWorkflowDispatchInputs substitutes the "{{pr_number}}", "{{ref}}",
